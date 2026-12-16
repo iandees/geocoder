@@ -34,14 +34,18 @@ export async function openBlob(readRange, parse = parseLine) {
     return lo;
   }
 
-  function lines(i) {
-    if (cache.has(i)) return cache.get(i);
+  // Only finished blocks are cached, never an in-flight read. The Workers runtime ties a promise to the request that
+  // created it: if that request ends first (type-ahead clients abort on every keystroke), the promise never settles and
+  // any other request awaiting it fails. So two requests that want the same uncached block each read it.
+  async function lines(i) {
+    const hit = cache.get(i);
+    if (hit) return hit;
     blob.reads++;
-    const p = readRange({ offset: offsets[i], length: offsets[i + 1] - offsets[i] }).then(gunzip).then((text) => text.split('\n'));
-    p.catch(() => cache.delete(i));
-    cache.set(i, p);
+    const text = await gunzip(await readRange({ offset: offsets[i], length: offsets[i + 1] - offsets[i] }));
+    const out = text.split('\n');
+    cache.set(i, out);
     if (cache.size > BLOCK_CACHE_SIZE) cache.delete(cache.keys().next().value);
-    return p;
+    return out;
   }
 
   /** Every row whose key is exactly `key`. One block. */

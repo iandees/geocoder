@@ -42,24 +42,25 @@ function getBias(c) {
   return null;
 }
 
-// Built once per isolate; a failed build is retried on the next request.
-let geocoderPromise;
-function getGeocoder(env) {
-  geocoderPromise ??= (async () => {
-    const readRange = async (range) => {
-      const obj = await env.INDEX.get(env.BLOB_KEY, { range });
-      if (!obj) throw new Error(`${env.BLOB_KEY} missing from R2`);
-      return obj.arrayBuffer();
-    };
-    const model = await env.INDEX.get('model.bin');
-    if (!model) throw new Error('model.bin missing from R2');
-    const [blob, parser] = await Promise.all([
-      openBlob(readRange),
-      model.arrayBuffer().then((m) => loadParser(wasmModule, new Uint8Array(m))),
-    ]);
-    return createGeocoder({ blob, parser, fallback: env.CENSUS_FALLBACK === 'true' ? censusFallback : null });
-  })().catch((e) => { geocoderPromise = undefined; throw e; });
-  return geocoderPromise;
+// The built geocoder is kept per isolate once it exists. The build itself is never shared between requests as a pending
+// promise: the Workers runtime ties a promise to the request that created it, so if that request is aborted mid-build
+// every request awaiting the same promise would fail. Requests that arrive during a build each build their own.
+let geocoderReady;
+async function getGeocoder(env) {
+  if (geocoderReady) return geocoderReady;
+  const readRange = async (range) => {
+    const obj = await env.INDEX.get(env.BLOB_KEY, { range });
+    if (!obj) throw new Error(`${env.BLOB_KEY} missing from R2`);
+    return obj.arrayBuffer();
+  };
+  const model = await env.INDEX.get('model.bin');
+  if (!model) throw new Error('model.bin missing from R2');
+  const [blob, parser] = await Promise.all([
+    openBlob(readRange),
+    model.arrayBuffer().then((m) => loadParser(wasmModule, new Uint8Array(m))),
+  ]);
+  geocoderReady ??= createGeocoder({ blob, parser, fallback: env.CENSUS_FALLBACK === 'true' ? censusFallback : null });
+  return geocoderReady;
 }
 
 const app = new Hono();
