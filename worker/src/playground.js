@@ -214,8 +214,8 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
   }
   function describe(p) {
     if (p.source === 'census') return { tag: 'Census', text: 'Census fallback' };
-    if (p.source === 'places') {
-      return { tag: 'Place', text: (p.kind || 'place') + (p.population ? ' \\u00b7 population ' + p.population.toLocaleString() : '') + (p.geoid ? ' \\u00b7 ' + p.geoid : '') };
+    if (p.source === 'census-places') {
+      return { tag: 'Census place', text: (p.kind || 'place') + (p.population ? ' \\u00b7 population ' + p.population.toLocaleString() : '') + (p.geoid ? ' \\u00b7 ' + p.geoid : '') };
     }
     if (p.source === 'tiger') return { tag: 'Interpolated', text: 'Estimated position on the street (TIGER address range)' };
     return { tag: 'Index', text: p.dataset === 'nad' ? 'National Address Database' : p.dataset === 'openaddresses' ? 'OpenAddresses' : (p.dataset || '') };
@@ -230,7 +230,17 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     qEl.setAttribute('aria-activedescendant', 'r' + i);
     if (markers[i]) markers[i].getElement().classList.add('active');
     items[i].scrollIntoView({ block: 'nearest' });
-    if (fly && map) map.flyTo({ center: features[i].geometry.coordinates, zoom: features[i].properties && features[i].properties.accuracy === 'place' ? zoomFor(features[i]) : Math.max(map.getZoom(), 16), essential: true });
+    if (fly && map) showFeature(features[i], true);
+  }
+
+  // Show one result: a place with a bbox is fitted to it (a little padding, never closer than zoom 14); a box that crosses the
+  // antimeridian (west > east: the Aleutians) or no box at all falls back to the centre point and the population-based zoom.
+  function showFeature(f, keepZoom) {
+    var p = f.properties || {}, b = f.bbox;
+    if (p.accuracy === 'place' && b && b.length === 4 && b.every(isFinite) && b[0] <= b[2] && b[1] <= b[3]) {
+      try { map.fitBounds([[b[0], b[1]], [b[2], b[3]]], { padding: 40, maxZoom: 14, essential: true }); return; } catch (e) { /* fall through */ }
+    }
+    map.flyTo({ center: f.geometry.coordinates, zoom: p.accuracy === 'place' ? zoomFor(f) : (keepZoom ? Math.max(map.getZoom(), 16) : zoomFor(f)), essential: true });
   }
 
   function render(fc) {
@@ -261,7 +271,7 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     });
     qEl.setAttribute('aria-expanded', features.length ? 'true' : 'false');
     var allPlaces = features.length > 0 && features.every(function (f) { return f.properties && f.properties.accuracy === 'place'; });
-    if (map && features.length === 1) map.flyTo({ center: features[0].geometry.coordinates, zoom: zoomFor(features[0]), essential: true });
+    if (map && features.length === 1) showFeature(features[0], false);
     else if (map && features.length) map.fitBounds(bounds, { padding: 60, maxZoom: allPlaces ? 11 : 16, duration: 600 });
   }
 

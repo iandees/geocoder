@@ -100,8 +100,9 @@ if (batchPath) {
   for (const f of features) {
     const [lon, lat] = f.geometry.coordinates;
     const p = f.properties;
-    const place = p.source === 'places' ? `${p.kind} ${p.geoid} pop ${p.population ?? '?'}` : '';
-    console.log(' ', p.label, f.geometry.coordinates.join(','), `${p.source}/${p.accuracy ?? '-'}`, p.dataset ?? '', place, cliBias ? `${km(cliBias, { lat, lon }).toFixed(1)} km` : '');
+    const place = p.source === 'census-places' ? `${p.kind} ${p.geoid} pop ${p.population ?? '?'} ${p.wikidata ?? '-'} ${p.county ?? ''}` : '';
+    const bbox = f.bbox ? `bbox ${f.bbox.join(',')}` : '';
+    console.log(' ', p.label, f.geometry.coordinates.join(','), `${p.source}/${p.accuracy ?? '-'}`, p.dataset ?? '', place, bbox, cliBias ? `${km(cliBias, { lat, lon }).toFixed(1)} km` : '');
   }
 }
 await addr?.close();

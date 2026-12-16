@@ -103,8 +103,8 @@ City comparison (`normCity`) treats "City of X", "Town of X", "Village of X", "B
 ### Place names (third blob)
 
 A query with no house number is a place name: "Springfield, IL", "saint paul", a half-typed "minneap". It is answered from a
-third blob, `data/places.agb` (1.26 MB, 46,153 places, 46,782 lines, 14 blocks, same container as the others), built by
-`places/build_places.py` from US Census Bureau public-domain data:
+third blob, `data/places.agb` (2.62 MB, 45,388 places, 45,998 lines, 26 blocks, same container as the others), built by
+`places/build_places.py` from US Census Bureau public-domain data and Wikidata (CC0):
 
 - the 2026 Gazetteer national files for places (incorporated places and CDPs) and county subdivisions
   (`https://www2.census.gov/geo/docs/maps-data/data/gazetteer/2026_Gazetteer/2026_Gaz_place_national.zip` and
@@ -112,19 +112,65 @@ third blob, `data/places.agb` (1.26 MB, 46,153 places, 46,782 lines, 14 blocks, 
 - population from the ACS 2024 5-year estimates, table B01003, column B01003_E001, taken from the table-based summary file
   `https://www2.census.gov/programs-surveys/acs/summary_file/2024/table-based-SF/data/5YRData/acsdt5y2024-b01003.dat`
   (all geographies in one file, joined on the Gazetteer's GEOIDFQ). The ACS API (`api.census.gov`) now redirects every
-  request to a "missing key" page, so it is not used. 59 of 46,153 places have no estimate; their population is left empty.
+  request to a "missing key" page, so it is not used. 59 of 45,388 places have no estimate; their population is left empty;
+- Wikidata, for a sitelink count and a QID per place (`places/wikidata_fetch.py`; one request at a time with a generic
+  User-Agent, back-off on 429/5xx, every response cached in `data/places_raw/wikidata/`, so a rerun works offline). The join key
+  is the GNIS Feature ID, which is the Gazetteer's `ANSICODE` and Wikidata's P590 (`wdt:P590`), 500 ids per SPARQL query
+  (98 queries, a few minutes). Where a GNIS id has several items the one whose instance-of is a settlement kind (city, town,
+  township, CDP, ...) and then the one with more sitelinks wins (a school or post office sharing the id loses). For a place the
+  FIPS 55-3 code (P774, `SS-PPPPP` = state FIPS and the GEOID's place part) is a second candidate and the item with more sitelinks
+  wins: the GNIS id of a consolidated "(balance)" entity such as Indianapolis or Athens GA belongs to a 1-2 sitelink stub item in
+  Wikidata, while the city's own item (165 sitelinks) carries the FIPS code (65 places changed item this way). An item claimed
+  by two rows (24 items, mostly a CDP and the town around it) stays with the row whose name equals its label. Coverage: 98.6% of the 32,363 Gazetteer places, 99.7% of the 16,103
+  functioning county subdivisions, 99.8% of the 2,000 most populous rows (by the GNIS id alone 97.6% / 99.7% / 99.3%); 98.9% of
+  the final rows. Of 47,971 joins, 180 have an item label and a Census name that do not contain each other (all spelling:
+  diacritics, "St." / "Saint", renamed places such as Squaw Valley CDP = Yokuts Valley, "Fort Rucker" = Fort Novosel); 30
+  random joins were checked by hand for name and state and all were right. If Wikidata cannot be reached and there is no cache the
+  build still succeeds, prints a warning, and leaves `wikidata` / `sitelinks` empty (the ranking then falls back to
+  population and kind);
+- the Census cartographic boundary files, `https://www2.census.gov/geo/tiger/GENZ2025/shp/cb_2025_us_place_500k.zip` and
+  `cb_2025_us_cousub_500k.zip` (the latest vintage that has both; GENZ2026 does not exist yet), for a bounding box per row. The
+  builder reads each polygon record's own bounding box from the `.shp` (standard library only, no geometry; the join is the
+  `.dbf` GEOID, the Gazetteer's form). The vintage is one year older than the Gazetteer, so a place created or renamed since has
+  no box: 99.9% of the Gazetteer places (32,344 of 32,363) and 100.0% of the subdivisions match; 19 of the 45,388 final rows have
+  an empty box (a few CDPs and towns, mostly NC, CA, CO). The shapefile is clipped to the shoreline.
 
 Rows: every place, plus county subdivisions with FUNCSTAT A (the functioning towns and townships of New England, NY, NJ, PA,
-the Midwest). A subdivision with the same normalized name as a place of the same state and a point within 5 km is the same
-community, and only the place is kept (2,312 of them; this keeps the place's population, which is often much smaller than the
-town's: "Islip CDP" 17k stands for "Islip town" 339k). Census suffixes are stripped from the name and kept as `kind`
+the Midwest). A subdivision with the same normalized name as a place of the same state is the same community, and only the
+place is kept, when their internal points are within 15 km, or within 25 km and in the same county (3,077 of them). Of the
+5,043 subdivisions that have a same-named place in the state, 2,312 are within 5 km, 734 more within 15 km, and the same-
+county share falls from 94% at 5-8 km and 75-86% at 8-15 km to 37% at 20-25 km and 3% at 40-60 km (the far ones are different
+towns: Glendale WI the city and the 655-person town 250 km away); at 15-25 km the pairs that share a county look like the same
+community (Crystal Falls, Conyngham, Minocqua) and the others do not (Hopewell, Harmony), which is why the longer cut needs the
+county. A merged row is the place (its name, kind, geoid, point and box) with the larger of the two populations (carried over
+for 2,239 places: "Islip CDP" 17k is now the 339k of "Islip town") and the item with more sitelinks of the two. One known
+mistake of the 25 km rule: "Green Bay town WI" (2,019 people, a different municipality 17 km out) is merged into Green Bay city.
+Census suffixes are stripped from the name and kept as `kind`
 (`Springfield city` is Springfield, kind `city`; `Scio township`, `Amherst Town city` (Massachusetts), `Nashville-Davidson
 metropolitan government (balance)` is Nashville, `Urban Honolulu CDP` is Honolulu; kinds: city, town, village, borough, township,
 municipality, plantation, cdp, comunidad, zona urbana). A line is `key, name, state, kind, geoid, population, land_km2, lon,
-lat`; `geoid` is in the Census Reporter form, `16000US<7-digit place GEOID>` for a place and `06000US<10-digit>` for a county
-subdivision. A place is written under every distinct key among `normCity(name)` ("st paul"), `normCityPlain(name)` (as spelled)
-and the plain key with st / ft / mt spelled out ("saint paul": the Gazetteer spells it "St. Paul", and the half-typed "sain"
-should find it). Lines are sorted by key and, within a key, by population descending.
+lat, wikidata, sitelinks, county, qualifier, west, south, east, north`; `geoid` is in the Census Reporter form,
+`16000US<7-digit place GEOID>` for a place and `06000US<10-digit>` for a county subdivision. `wikidata` is the QID and `sitelinks`
+its sitelink count (both empty when there is no item). `county` is the county (Wikidata's name for the county FIPS, P882; a
+Connecticut row says "... Planning Region") of the row: for a subdivision it is in its GEOID; a place has none in the Gazetteer, so
+it is the county of the nearest county subdivision's internal point in the state (the repo has no county polygons). Checked
+against the same-named subdivision, whose county is exact, it agrees for 99.7% of the 2,312 pairs within 5 km and 94% at 5-8 km;
+11.3% of places are flagged unsure at build time (the nearest subdivision of another county is less than 1.5 times as far),
+which are the ones next to a county line, and a place that spans counties gets the county of its internal point's neighbourhood.
+32 rows have no county name (their code is not among Wikidata's P882 items). `qualifier` is empty, except for the places of a state that share a normalized name
+with a more important one, which carry their county in the label ("Glendale, Monroe County, WI"; when two of them are in the same
+county the kind goes first, "Rutland, village, LaSalle County, IL"). `west, south, east, north` is the bounding box with 5 decimals,
+empty when unknown; a box that crosses the antimeridian is stored with west > east (GeoJSON; the reader handles it, and the
+builder prints the rows), and none of the 45,388 does. A place is written under every distinct key
+among `normCity(name)` ("st paul"), `normCityPlain(name)` (as spelled) and the plain key with st / ft / mt spelled out ("saint
+paul": the Gazetteer spells it "St. Paul", and the half-typed "sain" should find it). Lines are sorted by key and, within a key, by
+importance (below) descending.
+
+Same name in one state. Before this change 2,621 (name, state) groups held more than one place (7,412 rows); now 1,956 groups
+(5,982 rows) do: 1,357 pairs and 599 of three or more, nearly all genuinely different places (townships in different counties,
+a city and a distant town). The most important of a group keeps the plain label, the others carry the county, so no two rows
+share a label (checked: 0 shared labels). Both a city and a same-named township are returned when they are different places and
+one when they are the same community. The query can name the county ("glendale monroe county wi").
 
 The lookup is `worker/src/places.js`, used when the parser finds no house number and the places blob is configured
 (`PLACES_KEY`). It does not use the address parser's output beyond that test:
@@ -138,48 +184,116 @@ The lookup is `worker/src/places.js`, used when the parser finds no house number
    with exactly that name is returned, so "main st" or "university ave" do not return a town.
 4. Both spellings of the typed name (`normCity`, folding Saint/Fort/Mount, and as typed) are looked up as key prefixes (one
    or two reads of the same one or two blocks), merged and de-duplicated by geoid.
-5. Ranking: a place whose name equals the typed name comes before a longer name that starts with it ("Chicago" before "Chicago
-   Heights"). Then `score = ln(1 + population) - ln(1 + km / 50)`, highest first, where `km` is the distance to the bias point
-   (the distance term is 0 without a bias). At most 8 results.
+5. Ranking, highest score first, at most 8 results:
+   `score = importance + 5 * [name equals the typed name] - 2 * ln(1 + km / 50)` with
+   `importance = ln(1 + population) + 2 * ln(max(sitelinks, 20) / 20) - kind penalty`. `km` is the distance to the bias point
+   (the term is 0 without a bias); `sitelinks` is the Wikidata item's sitelink count, and a missing item or fewer than 20 counts as
+   20 (so a place without an item, or with a stub item, is not punished; only notable places gain); the kind penalty is 3 for a
+   township and 0.5 for a CDP, comunidad or zona urbana. The exact-name bonus 5 is a factor of about 150 in importance.
+6. The query may name the county after the name and before the state ("glendale monroe county wi", also "parish"): the name is
+   then looked up with that county as a filter.
 
-Why this formula: with no bias it is population order ("springfield" lists Springfield MO, MA, IL). The log distance term says
-roughly that 10 times the people is worth being 10 times farther away. Measured on 6 hand cases that need different answers
-(Portland with a bias in Maine must give ME and in Kansas OR; Springfield with a bias in Massachusetts MA and in Illinois IL;
-"chicago" typed in Minneapolis IL; Columbus with a bias in Georgia GA), and on how often a big city typed far from the bias is
-still first (300 of the most populous places, each with the bias at another top-2000 place 300 km or more away), and how often a
-place is first when the bias is 0.2 degrees (about 22 km) away (1,000 of the 2,000 most populous):
+Why: with population alone and a hard "exact name first" tier, "washington" listed Washington DC, then townships in Indiana
+(138k) and Ohio (63k); "chicago" listed Chicago ND (a township of 42 people) before Chicago Heights; "new york" a 197-person
+township second; "paris" Paris OH (a township) before Paris TX; "franklin" two townships before Franklin MA and OH. Wikidata
+sitelinks (the number of language editions and sister projects with a page on the item; median 24 for a US place, 138 for
+Springfield IL, 280 for Chicago) separate a town people know from a township of the same name, which population cannot (townships are
+large and have no town centre), and an exact-name bonus lets a far more important longer name beat an obscure exact one.
 
-| bias term | hand cases right | far bias, top-300 still first | near bias (0.2 deg) first |
-| --- | --- | --- | --- |
-| none (population only) | 2 / 6 | 94.0% | 78.5% |
-| `0.5 * ln(1 + km/50)` | 4 / 6 | 91.3% | 92.0% |
-| `1 * ln(1 + km/50)` (used) | 6 / 6 | 90.0% | 96.5% |
-| `2 * ln(1 + km/50)` | 6 / 6 | 83.7% | 98.7% |
-| `4 * ln(1 + km/50)` | 5 / 6 | 68.0% | 99.1% |
-| `1 * ln(1 + km/10)` | 6 / 6 | 89.3% | 98.0% |
-| `1 * ln(1 + km/200)` | 5 / 6 | 90.7% | 93.5% |
-| nearest first (population ignored) | 5 / 6 | 87.7% | 89.8% |
+Measured with each place looked up by its own name (right place first / in the top 5, %), on three sets of 2,000 rows of the
+blob: the most populous, a random draw of the rest, and the most-linked on Wikidata (the first set rewards population by how it is
+built and the third rewards sitelinks, so neither can settle which signal is right; the random set is the fair one). "Name, ST" is
+"Springfield, IL"; "+bias" puts the bias point 0.2 degrees (22 km) from the place; "first 6" is the first 6 letters, "-2" the name
+without its last 2 letters.
 
-The weight 1 is the smallest that gets all six hand cases right; a larger one lets a hamlet near the user beat a big city the user
-is plainly typing. (These figures come from a script that repeats the ranking on the candidate lists, so they differ slightly
-from the lookup test below.)
+| variant | Name, ST | Name | Name +bias | first 6 | first 6 +bias | -2 | -2 +bias |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **most populous 2,000** | | | | | | | |
+| a. population, exact-name tier (before) | 98.8 / 99.9 | 87.1 / 99.5 | 98.8 / 100 | 62.1 / 89.4 | 80.3 / 91.8 | 78.7 / 96.9 | 94.1 / 98.7 |
+| b. sitelinks only | 96.8 / 99.3 | 78.0 / 93.2 | 97.0 / 99.8 | 52.1 / 78.5 | 78.5 / 91.0 | 69.5 / 88.7 | 91.4 / 97.7 |
+| c. population + 1 x ln(1 + sitelinks) | 98.6 / 99.9 | 86.1 / 98.7 | 96.8 / 100 | 61.1 / 88.4 | 77.3 / 91.8 | 78.0 / 95.5 | 91.2 / 98.6 |
+| c. population + 2 x ln(1 + sitelinks) | 98.2 / 99.9 | 84.7 / 97.6 | 94.5 / 99.6 | 59.8 / 87.0 | 74.5 / 91.0 | 76.8 / 94.2 | 88.6 / 97.1 |
+| d. c(2) with sitelink floor 20, township -1, CDP -0.5, no item -1 | 98.0 / 99.9 | 83.7 / 97.0 | 93.6 / 99.0 | 58.7 / 86.3 | 73.1 / 90.1 | 76.0 / 93.6 | 87.8 / 96.4 |
+| e. population, exact name as a bonus of 5 | 98.8 / 99.9 | 87.1 / 99.5 | 98.8 / 100 | 64.1 / 91.2 | 87.3 / 98.5 | 79.3 / 97.4 | 96.2 / 99.6 |
+| **used**: floor 20 x 2, township -3, CDP -0.5, bonus 5, bias weight 2 | 97.9 / 99.9 | 83.5 / 96.3 | 96.4 / 99.9 | 62.6 / 89.4 | 89.4 / 98.6 | 77.3 / 94.0 | 93.8 / 98.8 |
+| **random 2,000 of the rest** | | | | | | | |
+| a. | 91.0 / 98.0 | 53.5 / 80.4 | 72.3 / 93.0 | 30.9 / 57.5 | 48.1 / 76.6 | 43.1 / 68.1 | 61.6 / 85.7 |
+| b. | 91.7 / 98.2 | 53.5 / 81.0 | 93.0 / 99.8 | 31.6 / 57.7 | 72.1 / 89.7 | 43.9 / 70.3 | 85.0 / 96.5 |
+| c. (1) | 90.8 / 98.2 | 53.9 / 80.0 | 67.9 / 90.3 | 30.9 / 57.1 | 44.5 / 72.7 | 43.1 / 68.5 | 57.4 / 82.3 |
+| c. (2) | 91.3 / 98.3 | 54.3 / 79.5 | 65.8 / 88.2 | 31.1 / 56.9 | 42.4 / 69.9 | 43.4 / 68.5 | 55.3 / 79.3 |
+| d. | 91.2 / 98.3 | 54.5 / 79.5 | 65.0 / 87.8 | 31.5 / 56.9 | 41.6 / 69.4 | 43.8 / 68.9 | 54.9 / 78.6 |
+| e. | 90.9 / 98.0 | 53.3 / 79.8 | 72.2 / 92.9 | 30.9 / 57.8 | 48.6 / 77.1 | 43.1 / 68.2 | 61.7 / 85.9 |
+| **used** | 90.5 / 97.8 | 53.5 / 77.9 | 78.1 / 94.3 | 31.4 / 57.6 | 57.9 / 86.1 | 43.9 / 68.7 | 69.6 / 89.1 |
+| **most-linked 2,000** | | | | | | | |
+| a. | 99.9 / 100 | 79.0 / 97.5 | 97.0 / 99.8 | 58.3 / 87.8 | 80.2 / 93.8 | 68.7 / 93.3 | 91.4 / 98.6 |
+| b. | 100 / 100 | 86.5 / 99.8 | 99.8 / 100 | 65.9 / 92.5 | 85.5 / 94.5 | 77.6 / 97.7 | 96.1 / 99.1 |
+| c. (1) | 100 / 100 | 81.5 / 98.7 | 96.5 / 99.9 | 60.8 / 89.9 | 79.3 / 94.0 | 71.4 / 95.0 | 90.9 / 98.8 |
+| c. (2) | 100 / 100 | 82.8 / 98.8 | 95.7 / 100 | 62.5 / 90.4 | 78.3 / 94.2 | 73.2 / 95.7 | 90.1 / 98.7 |
+| d. | 100 / 100 | 83.2 / 98.9 | 95.7 / 100 | 63.0 / 90.4 | 78.4 / 94.2 | 73.5 / 95.9 | 90.2 / 98.7 |
+| e. | 99.9 / 100 | 79.0 / 97.5 | 97.0 / 99.8 | 59.8 / 88.8 | 86.2 / 97.7 | 69.4 / 93.5 | 93.4 / 99.2 |
+| **used** | 100 / 100 | 83.1 / 98.8 | 98.7 / 100 | 66.9 / 93.9 | 94.2 / 99.7 | 74.7 / 96.3 | 97.5 / 99.9 |
 
-Measured on the blob's own rows (the 2,000 most populous places, and 2,000 random others), the right place (by geoid) is the top
-result for "Name, ST" 97.9% / 89.2% of the time (the misses are a township or CDP of the same name and state: the label is right
-100% / 99.9%), and in the top 5 99.6% / 98.1%. For the bare name with no bias it is first 79.7% / 52.4% (many places share a
-name; for the random group it is listed at all, in 8 results, 85.7%), and with a bias 0.2 degrees away 97.0% / 71.5% first.
-Type-ahead with no state: first 4 letters 39% / 14% first (bias 0.2 degrees away: 69% / 32%), first 6 letters 54% / 29% (78% / 47%),
-all but the last 2 letters 70% / 42% (91% / 60%); the right place is in the top 5 for 76-94% (top group) and 40-68% (random group)
-without a bias.
+(These runs are on the rows of the new blob, merged and carried over, so "a." is not the previous release; against the previous
+blob and code, "Name, ST" was 98.3 / 88.8 and "same name and state first" 100%.) What the tables say, honestly: no variant wins
+everywhere. On the random set, which has no built-in favourite, the bare name with no bias is unchanged by every variant (53.3
+to 54.5% first), because most of those places are the only one of their name or the most populous of it. The wins of the used
+formula over population alone are the exact-name bonus (variant e alone: "first 6, bias" +7.0 points on the populous set, little
+elsewhere) and the stronger bias term (together: "first 6, bias" +9.1 populous, +9.8 random, +14 most-linked; "-2, bias" +8.0 random);
+the sitelink blend with the township penalty costs 3.6 points of "Name, no bias" on the populous set (which is population-ranked by
+construction), gains 4.1 on the most-linked set, and is what fixes the hand cases above
+(Washington, Franklin, Paris, Jackson, Lincoln, Salem, Greenville): they are not measurable by looking a place up by its own name.
+The bias weight 2 (versus 1) restores what the blend lost near the bias ("Name +bias" 93.0 -> 96.4 populous, 65.2 -> 78.1
+random) and costs 3.7 points of "a big city typed far from the bias is still first" (86.3% vs 90.0%, 300 of the most populous places
+each with the bias another top-2000 place 300 km or more away); the six bias hand cases (Portland ME / OR, Springfield MA / IL, Chicago,
+Columbus GA) are right with weight 2 and one is wrong with weight 1 under the new importance.
+"Name, ST" right place first is 97.9% / 90.5% (populous / random); the misses are other places of the same name and state, and with
+the county in their labels they no longer look like duplicates. A query that includes a house number never reads this blob: 27,023
+house-number queries (with and without bias, ZIP or state) return identical features from the previous Worker code with no
+places blob and from this code with the new blob.
 
-Properties of a place feature: `label` (`Springfield, IL`), `source: "places"`, `accuracy: "place"`, `name`, `state`, `kind`,
-`geoid`, `population` (omitted if unknown). The point is the internal point of the place. There is no `housenumber`, `street`
-or `postcode`.
+Hand cases (top 3, no bias unless stated), before (population, tier) -> after (used):
 
-Rebuild (needs `node`; no other packages; raw downloads are kept in `data/places_raw/`, so a second run does not fetch again):
+- washington: DC, Washington IN (twp 138k), Washington OH (twp 63k) -> DC, Washington UT (32k), Washington IL (24k)
+- new york: New York NY, New York MO (twp, 197), New York FL (cdp) -> New York NY, New York Mills MN, New York Mills NY
+- chicago: Chicago IL, Chicago ND (twp, 42), Chicago Heights -> Chicago IL, Chicago Heights, Chicago Ridge
+- springfield: MO, MA, IL -> IL, MA, MO (bias Boston: MA, IL, MO; bias Chicago: IL, MO, OH)
+- portland: OR, ME, TX (bias Augusta: ME, OR, CT; bias Wichita: OR, ME, TX) unchanged
+- kansas city: MO, KS, also with a bias at downtown Kansas City KS: unchanged (MO's 510k a few km away beats KS's 155k)
+- hempstead: Hempstead NY (town 790k, and a second row for the village 58k) -> one Hempstead NY (the town and village are the same
+  community now) then Hempstead TX
+- main: Main PA (twp), Maine IL (twp 137k), Maine NY -> unchanged (Main PA is the only exact match)
+- columbus, madison, aurora, minneap, beverly hills, manhattan: unchanged order. franklin: TN, NJ twp, IN twp -> TN, MA, OH.
+  jackson: MS, TN, NJ twp -> MS, TN, Jacksonville FL. lincoln: NE, CA, IN twp -> NE, CA, IL. salem: OR, MA, NH -> OR, MA, VA.
+  richmond: VA, CA, KY -> VA, CA, IN. arlington: TX, VA (cdp), MA (cdp) unchanged. greenville: NC, SC, TX -> SC, NC, TX.
+  paris: OH twp, TX, TN -> TX, IL, KY. athens: GA, AL, OH -> GA, OH, AL. rome: GA, NY, OH twp -> GA, NY, WI. hollywood:
+  FL, SC, MN twp -> FL, SC, AL. venice: FL, MI twp, OH twp -> FL, IL, NY. san jose: CA, PR, NM cdp -> CA, PR, IL.
+  st paul: MN, MO, NE -> MN, NE, MO.
+- brooklyn is not a Census place (it is a borough of New York City): the answer is Brooklyn OH, Brooklyn CT, Brooklyn IA.
+
+Duplicate-looking results now: "glendale wi" -> `Glendale, WI` (the city, Milwaukee County) and `Glendale, Monroe County, WI` (the town of 655);
+"springfield il" -> one Springfield, IL (the city and the township merged); "washington pa" -> `Washington, PA` (the city) and
+`Washington, Franklin County, PA`, `Washington, Westmoreland County, PA`, ... (the townships); "franklin wi", "union nj", "lincoln ne"
+likewise; "madison wi" and "jackson mi" return one place each.
+
+Limitations. Sitelinks measure notability on Wikipedia, not size: they are tied to how many language editions a bot or
+volunteer wrote about the place, and the median US place already has 24; below 20 the term is flat on purpose. A consolidated
+city-county ("Honolulu", "Nashville", "Louisville", "Arlington VA" as a CDP, Butte MT, Milford CT) can still be joined to a stub
+item with 1-4 sitelinks (the importance is then population alone, which for these is large). The county of a place is
+approximate (above). A box is the bounding box of the Census polygon: an exclave or an annexed strip makes it much larger than the
+place feels (Blue Ridge TX 56 times its land area, Alvin TX 41x, Houston 6,100 km2, Sitka / Wrangell / Juneau 15,000-22,000 km2
+because the city-boroughs include water and forest) and the CB vintage (2025) is a year behind the Gazetteer (2026).
+
+Properties of a place feature: `label` (`Springfield, IL`; `Glendale, Monroe County, WI` for the less important of two same-named
+places in a state), `source: "census-places"`, `accuracy: "place"`, `name`, `state`, `kind`, `geoid`, `county` (omitted if unknown),
+`population` (omitted if unknown), `wikidata` (the QID, omitted if none). The Feature has a standard GeoJSON `bbox` member
+`[west, south, east, north]` (omitted if unknown; west > east for a box crossing the antimeridian). The point is the internal
+point of the place. There is no `housenumber`, `street` or `postcode`.
+
+Rebuild (needs `node`; no other packages; raw downloads, including the Wikidata responses, are kept in `data/places_raw/`, so a
+second run does not fetch again; the first run makes about 160 Wikidata requests and 2 Census downloads and takes some minutes):
 
 ```sh
-uv run --no-project python -I places/build_places.py          # -> data/places.agb (1.26 MB)
+uv run --no-project python -I places/build_places.py          # -> data/places.agb (2.62 MB)
 uv run --with=awscli aws s3 cp data/places.agb s3://<bucket>/places-v1.agb --endpoint-url https://<account id>.r2.cloudflarestorage.com
 ```
 
@@ -196,9 +310,10 @@ shorter than 3 characters. Feature properties:
 | property | meaning |
 | --- | --- |
 | `label` | display string, e.g. `300 Washington Ave N, Minneapolis, MN 55401`, or `Springfield, IL` for a place |
-| `source` | `index` (our data), `tiger` (interpolated from a TIGER address range), `places` (a city, town or other place name) or `census` (fallback) |
-| `accuracy` | `point` (a real address point, `source` is `index`), `interpolated` (`source` is `tiger`: a point on the street at the estimated position, typically within 50-200 m) or `place` (`source` is `places`: the internal point of a city, town, township or CDP, not an address). Not present for `census`. Branch on this field |
-| `name`, `kind`, `geoid`, `population` | only when `source` is `places`. `name` is the name without Census suffixes, `kind` is `city`, `town`, `village`, `borough`, `township`, `municipality`, `plantation`, `cdp`, `comunidad` or `zona urbana`, `geoid` is the Census Reporter form (`16000US1772000` for a place, `06000US...` for a county subdivision), `population` the ACS 5-year estimate (absent if unknown). `state` is also set |
+| `source` | `index` (our data), `tiger` (interpolated from a TIGER address range), `census-places` (a Census place or county subdivision name: city, town, township, CDP; `kind` tells them apart) or `census` (fallback) |
+| `accuracy` | `point` (a real address point, `source` is `index`), `interpolated` (`source` is `tiger`: a point on the street at the estimated position, typically within 50-200 m) or `place` (`source` is `census-places`: the internal point of a city, town, township or CDP, not an address). Not present for `census`. Branch on this field |
+| `bbox` (on the Feature, not in `properties`) | `[west, south, east, north]`, only for a `census-places` result whose Census boundary is known (west > east if it crosses the antimeridian) |
+| `name`, `kind`, `geoid`, `county`, `population`, `wikidata` | only when `source` is `census-places`. `county` is the county name (it is also in the label of the less important of two same-named places in a state), `wikidata` the Wikidata QID. `name` is the name without Census suffixes, `kind` is `city`, `town`, `village`, `borough`, `township`, `municipality`, `plantation`, `cdp`, `comunidad` or `zona urbana`, `geoid` is the Census Reporter form (`16000US1772000` for a place, `06000US...` for a county subdivision), `population` the ACS 5-year estimate (absent if unknown). `state` is also set |
 | `dataset` | `openaddresses` or `nad`; only when `source` is `index` |
 | `housenumber`, `street`, `city`, `state`, `postcode` | address parts; only when `source` is `index` or `tiger`. `housenumber`, `street` and `city` are in display form (below), `state` and `postcode` as stored. For `tiger`, `housenumber` is the number as typed and `street`/`city`/`postcode` come from the TIGER range (`city` and `postcode` can be empty) |
 
@@ -287,7 +402,7 @@ Run everything from the repo root. Python is run as `uv run --no-project --with 
 
 Worker settings are in `worker/wrangler.jsonc`: the R2 binding `INDEX`, and the vars `BLOB_KEY`, `RANGES_KEY`, `PLACES_KEY`,
 `ALLOWED_ORIGIN` and `CENSUS_FALLBACK`. To publish a new blob without downtime, upload it under a new key and change `BLOB_KEY`
-(or `RANGES_KEY`, `PLACES_KEY`). The response cache name (`addressgeocoder-geojson-v12` in `index.js`) is bumped when response
+(or `RANGES_KEY`, `PLACES_KEY`). The response cache name (`addressgeocoder-geojson-v14` in `index.js`) is bumped when response
 shapes change, so a deploy does not serve day-old cached answers.
 
 Local testing runs the geocoder against local blobs and a local `model.bin`, without the Worker runtime:
