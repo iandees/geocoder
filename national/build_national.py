@@ -7,11 +7,19 @@ usage (from the addressgeocoder repo root):
 Inputs (see extract_us.sql and nad/extract_nad.py): OpenAddresses rows (number, street, unit, city, postcode, lon, lat)
 and NAD rows (number, number_prefix, number_suffix, street, unit, city, postcode, lon, lat, ...), both partitioned by state.
 
-Dedupe: within a state, two rows are the same address when they share the normalized street (normalize.norm_street),
-the house number including prefix/suffix, and lie within about 100 m of each other. Rows are ranked OpenAddresses first,
-then NAD, then arbitrary but stable; a row is dropped if a higher-ranked row is its duplicate. Units are ignored, so
-apartments in one building collapse to one point. Rows with the same street and number farther apart than that are kept:
-they're usually different towns.
+Streets and cities are normalized by worker/src/normalize.js (run through national/normalize_cli.mjs), the same code
+the Worker runs at request time. A trailing ", <state> [ZIP]" in the city field ("Kewaskum, WI") is stripped first.
+Rows with house number 0 are dropped: they are placeholders ("0 UNKNOWN").
+
+Dedupe: within a state, two rows with the same normalized street and house number (including prefix/suffix) are
+duplicates when either
+  1. they lie within about 100 m of each other, or
+  2. they have the same non-empty 5-digit ZIP and lie within about 500 m (parcel centroid vs rooftop from overlapping sources).
+Rows are ranked: OpenAddresses before NAD, then precise coordinates before coarse ones (coarse: raw lon and lat both
+already rounded to 3 decimals), then rows with a city before rows without, then by row id (a strict total order,
+so a pair never drops each other); a row is dropped if a higher-ranked row is its duplicate under either rule. Units are
+ignored, so apartments in one building collapse to one point. Rows with the same street and number farther apart than that
+(and not sharing a ZIP within 500 m) are kept: they're usually different towns.
 
 Output: <out>/state=XX/data.parquet with columns
   street_norm, street, number (bigint), prefix, suffix, city, city_norm, zip (5 digits or ''), state, lon, lat, src
@@ -20,14 +28,32 @@ Output: <out>/state=XX/data.parquet with columns
 import argparse
 import csv
 import glob
+import json
 import os
-import sys
+import re
+import subprocess
 import time
 
 import duckdb
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from normalize import norm_street, norm_city  # noqa: E402
+NORMALIZE_CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'normalize_cli.mjs')
+
+
+def strip_state(city, state):
+    """Some sources put the state (and ZIP) in the city field: "Kewaskum, WI", "Dallas, TX  75110"."""
+    return re.sub(rf'(?i),\s*{state}(\s+\d{{5}}(-\d{{4}})?)?\.?$', '', city.strip())
+
+
+def normalize_all(kind, values):
+    """Normalize strings with the Worker's own normalizer (worker/src/normalize.js), so build and query agree."""
+    if not values:
+        return []
+    r = subprocess.run(['node', NORMALIZE_CLI, kind], input='\n'.join(json.dumps(v) for v in values) + '\n',
+                       capture_output=True, text=True, check=True)
+    out = [json.loads(line) for line in r.stdout.splitlines()]
+    assert len(out) == len(values), (kind, len(out), len(values))
+    return out
+
 
 p = argparse.ArgumentParser()
 p.add_argument('--states', default='ALL')
@@ -51,6 +77,8 @@ con.execute("set preserve_insertion_order=false")
 
 DUP_DLAT = 0.0009   # about 100 m
 DUP_DLON = 0.0013   # about 100 m at 45 degrees latitude (a bit more in the south, a bit less in the far north)
+ZIP_DLAT = 0.0045   # about 500 m, for rows that share a ZIP
+ZIP_DLON = 0.0060
 
 
 def has_nad(state):
@@ -68,13 +96,13 @@ def build_state(state):
     if nad_on:
         srcs.append(f"select street, city from read_parquet('{nad_glob}')")
     union = ' union all '.join(srcs)
-    for name, col, fn in (('streets', 'street', norm_street), ('cities', 'city', norm_city)):
+    for name, col in (('streets', 'street'), ('cities', 'city')):
         path = f'{args.work}/{name}_{state}.csv'
+        values = [v for (v,) in con.execute(f"select distinct {col} from ({union}) where {col} is not null").fetchall()]
         with open(path, 'w', newline='', encoding='utf-8') as f:
             w = csv.writer(f)
             w.writerow([col, f'{col}_norm'])
-            for (v,) in con.execute(f"select distinct {col} from ({union}) where {col} is not null").fetchall():
-                w.writerow([v, fn(v)])
+            w.writerows(zip(values, normalize_all(col, [strip_state(v, state) if col == 'city' else v for v in values])))
         con.execute(f"create or replace temp table {name} as select * from read_csv('{path}', header=true, all_varchar=true, delim=',', quote='\"', escape='\"')")
         os.remove(path)
 
@@ -95,28 +123,40 @@ def build_state(state):
            try_cast(regexp_extract(c.number_str, '^(\\D*)(\\d+)(.*)$', 2) as bigint) as number,
            lower(regexp_replace(regexp_extract(c.number_str, '^(\\D*)(\\d+)(.*)$', 3), '[^A-Za-z0-9]', '', 'g')) as suffix,
            trim(regexp_replace(c.street, '\\s+', ' ', 'g')) as street, s.street_norm,
-           case when lower(trim(c.city)) in ('not stated', 'unknown', 'n/a', 'none', '') then null else trim(c.city) end as city,
+           case when lower(trim(c.city)) in ('not stated', 'unknown', 'n/a', 'none', '') then null
+                else regexp_replace(trim(c.city), '(?i),\\s*{state}(\\s+\\d{{5}}(-\\d{{4}})?)?\\.?$', '') end as city,
            case when lower(trim(c.city)) in ('not stated', 'unknown', 'n/a', 'none', '') then '' else coalesce(ci.city_norm, '') end as city_norm,
            case when length(regexp_replace(coalesce(c.postcode, ''), '[^0-9]', '', 'g')) >= 5
                 then left(regexp_replace(c.postcode, '[^0-9]', '', 'g'), 5) else '' end as zip,
-           c.lon, c.lat
+           c.lon, c.lat,
+           case when abs(c.lon - round(c.lon, 3)) < 1e-9 and abs(c.lat - round(c.lat, 3)) < 1e-9 then 1 else 0 end as coarse,
+           case when lower(trim(c.city)) in ('not stated', 'unknown', 'n/a', 'none', '') or c.city is null then 1 else 0 end as nocity
     from ({cand}) c
     join streets s on s.street = c.street
     left join cities ci on ci.city = c.city
-    where s.street_norm <> '' and try_cast(regexp_extract(c.number_str, '^(\\D*)(\\d+)(.*)$', 2) as bigint) is not null
+    where s.street_norm <> '' and try_cast(regexp_extract(c.number_str, '^(\\D*)(\\d+)(.*)$', 2) as bigint) > 0
     """)
     n_oa = con.execute("select count(*) from cand where src=0").fetchone()[0]
     n_nad = con.execute("select count(*) from cand where src=1").fetchone()[0]
+    print('%s coarse_candidates=%d' % (state, con.execute("select sum(coarse) from cand").fetchone()[0]), flush=True)
 
-    # 3. dedupe: drop a row when a higher-ranked row has the same street/number/suffix within ~100 m
+    # 3. dedupe: drop a row when a higher-ranked row (src, then precise-before-coarse, then has-a-city, then rid) has the
+    #    same street/number/prefix/suffix and is either within ~100 m, or in the same non-empty ZIP within ~500 m.
+    #    Two not-exists clauses keep each join simple.
+    rank = """(b.src < a.src or (b.src = a.src and (b.coarse < a.coarse or (b.coarse = a.coarse and
+              (b.nocity < a.nocity or (b.nocity = a.nocity and b.rid < a.rid))))))"""
+    same = "b.street_norm = a.street_norm and b.number = a.number and b.prefix = a.prefix and b.suffix = a.suffix"
     con.execute(f"""
     create or replace temp table keep as
     select a.* from cand a
     where not exists (
       select 1 from cand b
-      where b.street_norm = a.street_norm and b.number = a.number and b.prefix = a.prefix and b.suffix = a.suffix
-        and (b.src < a.src or (b.src = a.src and b.rid < a.rid))
+      where {same} and {rank}
         and abs(b.lat - a.lat) < {DUP_DLAT} and abs(b.lon - a.lon) < {DUP_DLON}
+    ) and not exists (
+      select 1 from cand b
+      where {same} and {rank} and a.zip <> '' and b.zip = a.zip
+        and abs(b.lat - a.lat) < {ZIP_DLAT} and abs(b.lon - a.lon) < {ZIP_DLON}
     )""")
     kept_oa = con.execute("select count(*) from keep where src=0").fetchone()[0]
     kept_nad = con.execute("select count(*) from keep where src=1").fetchone()[0]

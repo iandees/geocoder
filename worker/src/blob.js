@@ -1,0 +1,68 @@
+// Reader for the address blob written by national/build_blob.py (the format is documented there).
+// readRange({offset, length} | {suffix}) -> Promise<ArrayBuffer> is the only I/O: an R2 range read in the Worker, a file
+// read in tests. One lookup is one range read; decoded blocks are kept in a small per-isolate cache.
+const TRAILER_BYTES = 16;
+const BLOCK_CACHE_SIZE = 16;
+
+const gunzip = (buf) => new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+
+function parseLine(line) {
+  const [key, hn, street, city, state, zip, lon, lat, src] = line.split('\t');
+  const sp = key.indexOf(' ');
+  return {
+    key, housenumber: hn || key.slice(0, sp), street, city, state, zip, lon: Number(lon), lat: Number(lat),
+    dataset: src === '1' ? 'nad' : 'openaddresses',
+  };
+}
+
+export async function openBlob(readRange) {
+  const t = new DataView(await readRange({ suffix: TRAILER_BYTES }));
+  const magic = String.fromCharCode(t.getUint8(12), t.getUint8(13), t.getUint8(14), t.getUint8(15));
+  if (magic !== 'AGB1') throw new Error('not an address blob');
+  const index = JSON.parse(await gunzip(await readRange({ offset: Number(t.getBigUint64(0, true)), length: t.getUint32(8, true) })));
+  const { keys, offsets } = index;
+  const cache = new Map();
+  const blob = { reads: 0, rows: index.rows, blocks: keys.length };
+
+  // the last block whose first key is <= key: the only block that can hold it
+  function blockFor(key) {
+    let lo = 0, hi = keys.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (keys[mid] <= key) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+  }
+
+  function lines(i) {
+    if (cache.has(i)) return cache.get(i);
+    blob.reads++;
+    const p = readRange({ offset: offsets[i], length: offsets[i + 1] - offsets[i] }).then(gunzip).then((text) => text.split('\n'));
+    p.catch(() => cache.delete(i));
+    cache.set(i, p);
+    if (cache.size > BLOCK_CACHE_SIZE) cache.delete(cache.keys().next().value);
+    return p;
+  }
+
+  /** Every row whose key is exactly `key`. One block. */
+  blob.exact = async (key) => {
+    const want = key + '\t';
+    return (await lines(blockFor(key))).filter((l) => l.startsWith(want)).map(parseLine);
+  };
+
+  /** Rows whose key starts with `prefix`, in key order, reading at most maxBlocks blocks and returning at most maxRows. */
+  blob.prefix = async (prefix, maxBlocks, maxRows) => {
+    const out = [];
+    let i = blockFor(prefix);
+    for (let n = 0; n < maxBlocks && i < keys.length; n++, i++) {
+      for (const l of await lines(i)) {
+        if (l.startsWith(prefix)) { out.push(parseLine(l)); if (out.length >= maxRows) return out; }
+      }
+      // later blocks can only match if the next one starts inside the prefix's range
+      if (i + 1 >= keys.length || !keys[i + 1].startsWith(prefix)) break;
+    }
+    return out;
+  };
+
+  return blob;
+}

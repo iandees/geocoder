@@ -1,14 +1,18 @@
-// Address geocoder Worker: HTTP layer. The geocoding itself is in geocoder.js.
+// Address geocoder Worker: HTTP layer. The geocoding itself is in geocoder.js; the data is one blob in R2 (blob.js).
 //   GET /v1/geocode?q=<text>[&state=XX]  ->  GeoJSON FeatureCollection of Point features (application/geo+json)
 //   properties: label, source ('index' | 'census'), and for index matches dataset ('openaddresses' | 'nad'),
 //   housenumber, street, city, state, postcode
-// The requester's state (Cloudflare's request region for US visitors, or ?state=) is only a hint for which states to
-// search first; a query that names a state or ZIP uses that instead, and nothing is excluded from the search.
+// The requester's state (Cloudflare's request region for US visitors, or ?state=) only ranks results; a query that
+// names a state, ZIP or city is filtered by it, and the requester's state never excludes anything.
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { cache } from 'hono/cache';
-import { geocode } from './geocoder.js';
+import wasmModule from './addressparser.wasm';
+import { openBlob } from './blob.js';
+import { loadParser } from './parser.js';
+import { createGeocoder, censusFallback } from './geocoder.js';
 import { toStateCode } from './states.js';
+import { PLAYGROUND_HTML } from './playground.js';
 
 const collection = (features, extra = {}) => ({ type: 'FeatureCollection', features, ...extra });
 const geojson = (c, body, status = 200) => c.body(JSON.stringify(body), status, { 'Content-Type': 'application/geo+json' });
@@ -20,10 +24,32 @@ function hintState(c) {
   return cf && cf.country === 'US' ? toStateCode(cf.regionCode) : null;
 }
 
+// Built once per isolate; a failed build is retried on the next request.
+let geocoderPromise;
+function getGeocoder(env) {
+  geocoderPromise ??= (async () => {
+    const readRange = async (range) => {
+      const obj = await env.INDEX.get(env.BLOB_KEY, { range });
+      if (!obj) throw new Error(`${env.BLOB_KEY} missing from R2`);
+      return obj.arrayBuffer();
+    };
+    const model = await env.INDEX.get('model.bin');
+    if (!model) throw new Error('model.bin missing from R2');
+    const [blob, parser] = await Promise.all([
+      openBlob(readRange),
+      model.arrayBuffer().then((m) => loadParser(wasmModule, new Uint8Array(m))),
+    ]);
+    return createGeocoder({ blob, parser, fallback: env.CENSUS_FALLBACK === 'true' ? censusFallback : null });
+  })().catch((e) => { geocoderPromise = undefined; throw e; });
+  return geocoderPromise;
+}
+
 const app = new Hono();
 
 // Browsers on the site call this directly; everything else is same-origin or server-side
 app.use('*', (c, next) => cors({ origin: c.env.ALLOWED_ORIGIN || '*', allowMethods: ['GET', 'OPTIONS'] })(c, next));
+
+app.get('/', (c) => c.html(PLAYGROUND_HTML, 200, { 'Cache-Control': 'public, max-age=300' }));
 
 app.get('/health', (c) => c.json({ ok: true }));
 
@@ -32,7 +58,7 @@ v1.get(
   '/geocode',
   // results depend on the requester's state, so it's part of the cache key
   cache({
-    cacheName: 'addressgeocoder-geojson-v7',
+    cacheName: 'addressgeocoder-geojson-v8',
     cacheControl: 'public, max-age=86400',
     keyGenerator: (c) => `${c.req.url}|${hintState(c) ?? ''}`,
   }),
@@ -40,10 +66,10 @@ v1.get(
     const q = (c.req.query('q') || '').trim().slice(0, 200);
     if (q.length < 3) return geojson(c, collection([]));
     const t0 = Date.now();
-    const { features, reads, exhausted } = await geocode(c.env, q, hintState(c));
+    const geocode = await getGeocoder(c.env);
+    const { features, reads } = await geocode(q, hintState(c));
     c.header('Server-Timing', `geocode;dur=${Date.now() - t0}`);
-    c.header('X-Shard-Reads', String(reads));
-    if (exhausted) c.header('X-Search-Truncated', '1');
+    c.header('X-Range-Reads', String(reads));
     return geojson(c, collection(features));
   },
 );
