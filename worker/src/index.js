@@ -1,7 +1,7 @@
 // Address geocoder Worker: HTTP layer. The geocoding itself is in geocoder.js; the data is one blob in R2 (blob.js).
 //   GET /v1/geocode?q=<text>[&lat=<deg>&lon=<deg>]  ->  GeoJSON FeatureCollection of Point features (application/geo+json)
-//   properties: label, source ('index' | 'census'), and for index matches dataset ('openaddresses' | 'nad'),
-//   housenumber, street, city, state, postcode
+//   properties: label, source ('index' | 'tiger' | 'census'), accuracy ('point' | 'interpolated'; not for census), and for
+//   index matches dataset ('openaddresses' | 'nad'); housenumber, street, city, state, postcode (index and tiger)
 // A bias point (?lat=&lon=, or Cloudflare's approximate location for US visitors) only ranks results, nearest first, after
 // the ZIP / city / state the query names; a query that names those is filtered by them, and the bias never excludes anything.
 // The point actually used is reported in the X-Bias header.
@@ -10,6 +10,7 @@ import { cors } from 'hono/cors';
 import { cache } from 'hono/cache';
 import wasmModule from './addressparser.wasm';
 import { openBlob } from './blob.js';
+import { parseRangeLine } from './ranges.js';
 import { loadParser } from './parser.js';
 import { createGeocoder, censusFallback } from './geocoder.js';
 import { PLAYGROUND_HTML } from './playground.js';
@@ -42,24 +43,40 @@ function getBias(c) {
   return null;
 }
 
-// The built geocoder is kept per isolate once it exists. The build itself is never shared between requests as a pending
-// promise: the Workers runtime ties a promise to the request that created it, so if that request is aborted mid-build
-// every request awaiting the same promise would fail. Requests that arrive during a build each build their own.
+const r2Reader = (env, key) => async (range) => {
+  const obj = await env.INDEX.get(key, { range });
+  if (!obj) throw new Error(`${key} missing from R2`);
+  return obj.arrayBuffer();
+};
+
+// The TIGER ranges blob, opened on the first request that has no exact match in the address index (see geocoder.js), so
+// requests the address index answers never read it. Same R2 binding; off unless RANGES_KEY is set. A failed open is retried
+// on the next request that needs it.
+//
+// Only finished objects are kept at module level, never a pending promise: the Workers runtime ties a promise to the request
+// that created it, and type-ahead clients abort the previous request on every keystroke. If the aborted request owned a pending
+// promise it never settles, and every later request awaiting it fails ("This promise was created by a request that has since
+// ended"). So requests that arrive during a build each do their own build; the first to finish keeps its result.
+let rangesReady;
+async function getRanges(env) {
+  if (rangesReady) return rangesReady;
+  const b = await openBlob(r2Reader(env, env.RANGES_KEY), parseRangeLine);
+  rangesReady ??= b;
+  return rangesReady;
+}
+
+// Built once per isolate (finished object only, see above); a failed build is retried on the next request.
 let geocoderReady;
 async function getGeocoder(env) {
   if (geocoderReady) return geocoderReady;
-  const readRange = async (range) => {
-    const obj = await env.INDEX.get(env.BLOB_KEY, { range });
-    if (!obj) throw new Error(`${env.BLOB_KEY} missing from R2`);
-    return obj.arrayBuffer();
-  };
+  const readRange = r2Reader(env, env.BLOB_KEY);
   const model = await env.INDEX.get('model.bin');
   if (!model) throw new Error('model.bin missing from R2');
   const [blob, parser] = await Promise.all([
     openBlob(readRange),
     model.arrayBuffer().then((m) => loadParser(wasmModule, new Uint8Array(m))),
   ]);
-  geocoderReady ??= createGeocoder({ blob, parser, fallback: env.CENSUS_FALLBACK === 'true' ? censusFallback : null });
+  geocoderReady ??= createGeocoder({ blob, ranges: env.RANGES_KEY ? () => getRanges(env) : null, parser, fallback: env.CENSUS_FALLBACK === 'true' ? censusFallback : null });
   return geocoderReady;
 }
 
@@ -77,7 +94,7 @@ v1.get(
   '/geocode',
   // an explicit lat/lon is already in the URL; the automatic (Cloudflare) bias is not, so it goes in the cache key
   cache({
-    cacheName: 'addressgeocoder-geojson-v10',
+    cacheName: 'addressgeocoder-geojson-v11',
     cacheControl: 'public, max-age=86400',
     keyGenerator: (c) => {
       const b = getBias(c);

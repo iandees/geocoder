@@ -1,16 +1,24 @@
 // Local test of the geocoder against the real blob, with file-backed I/O and no Worker runtime.
-//   node worker/test/local.mjs "<query>" [--lat <n> --lon <n>] [--blob path] [--model path]
-//   node worker/test/local.mjs --batch queries.jsonl [--blob path] [--out results.jsonl]
+//   node worker/test/local.mjs "<query>" [--lat <n> --lon <n>] [--blob path] [--model path] [--ranges path | --no-ranges] [--no-index]
+//   node worker/test/local.mjs --batch queries.jsonl [--blob path] [--out results.jsonl] [same options]
+//     --ranges path   TIGER ranges blob; default data/ranges.agb if that file exists. --no-ranges turns interpolation off.
+//     --no-index      replace the address blob with an empty one, to measure the TIGER path alone on real addresses.
 //     queries.jsonl: one {"q", "lon", "lat", "bias_lat", "bias_lon"} per line; lon/lat are the expected answer, the bias
 //     fields are optional. A query is a hit when the top feature is within 0.0005 degrees of lon/lat.
 // Run from the repo root.
 import fs from 'node:fs';
 import { openBlob } from '../src/blob.js';
+import { parseRangeLine } from '../src/ranges.js';
 import { loadParser } from '../src/parser.js';
 import { createGeocoder } from '../src/geocoder.js';
 
 const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(name); return i >= 0 ? args.splice(i, 2)[1] : dflt; };
+const flag = (name) => { const i = args.indexOf(name); if (i >= 0) args.splice(i, 1); return i >= 0; };
+const noIndex = flag('--no-index');
+const noRanges = flag('--no-ranges');
+const rangesArg = opt('--ranges', null);
+const rangesPath = noRanges ? null : rangesArg ?? (fs.existsSync('data/ranges.agb') ? 'data/ranges.agb' : null);
 const blobPath = opt('--blob', 'data/addresses.agb');
 const modelPath = opt('--model', 'model/model.bin');
 const batchPath = opt('--batch', null);
@@ -21,23 +29,33 @@ const cliBias = biasLat !== null && biasLon !== null && Number.isFinite(Number(b
   ? { lat: Number(biasLat), lon: Number(biasLon) } : null;
 if ((biasLat !== null || biasLon !== null) && !cliBias) { console.error('--lat and --lon must both be given, as numbers'); process.exit(2); }
 
-const fh = await fs.promises.open(blobPath, 'r');
-const size = (await fh.stat()).size;
-async function readRange(r) {
-  const offset = r.suffix !== undefined ? size - r.suffix : r.offset;
-  const length = r.suffix !== undefined ? r.suffix : r.length;
-  const buf = Buffer.alloc(length);
-  const { bytesRead } = await fh.read(buf, 0, length, offset);
-  if (bytesRead !== length) throw new Error('short read');
-  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + length);
+// file-backed readRange for openBlob
+async function fileReader(path) {
+  const fh = await fs.promises.open(path, 'r');
+  const size = (await fh.stat()).size;
+  const readRange = async (r) => {
+    const offset = r.suffix !== undefined ? size - r.suffix : r.offset;
+    const length = r.suffix !== undefined ? r.suffix : r.length;
+    const buf = Buffer.alloc(length);
+    const { bytesRead } = await fh.read(buf, 0, length, offset);
+    if (bytesRead !== length) throw new Error('short read');
+    return buf.buffer.slice(buf.byteOffset, buf.byteOffset + length);
+  };
+  return { readRange, close: () => fh.close() };
 }
 
 const t0 = performance.now();
 const wasm = await WebAssembly.compile(fs.readFileSync('worker/src/addressparser.wasm'));
 const parser = await loadParser(wasm, new Uint8Array(fs.readFileSync(modelPath)));
-const blob = await openBlob(readRange);
-const geocode = createGeocoder({ blob, parser, fallback: null });
-console.error(`opened ${blobPath}: ${blob.rows} rows, ${blob.blocks} blocks in ${(performance.now() - t0).toFixed(0)} ms`);
+const addr = noIndex ? null : await fileReader(blobPath);
+const blob = noIndex
+  ? { reads: 0, rows: 0, blocks: 0, exact: async () => [], prefix: async () => [] }   // stub: the index never matches
+  : await openBlob(addr.readRange);
+const rangesFile = rangesPath ? await fileReader(rangesPath) : null;
+const ranges = rangesFile ? await openBlob(rangesFile.readRange, parseRangeLine) : null;
+const geocode = createGeocoder({ blob, ranges, parser, fallback: null });
+console.error(`opened ${noIndex ? 'no address index' : blobPath}: ${blob.rows} rows, ${blob.blocks} blocks; `
+  + `ranges ${rangesPath ?? 'off'}${ranges ? ` (${ranges.rows} rows)` : ''}; ${(performance.now() - t0).toFixed(0)} ms`);
 
 if (batchPath) {
   const lines = fs.readFileSync(batchPath, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
@@ -52,7 +70,8 @@ if (batchPath) {
     const hit = !!top && Math.abs(top.geometry.coordinates[0] - t.lon) <= 0.0005 && Math.abs(top.geometry.coordinates[1] - t.lat) <= 0.0005;
     if (hit) hits++;
     if (!features.length) empty++;
-    out.push({ ...t, hit, n: features.length, top: top?.properties.label, ms: performance.now() - s });
+    out.push({ ...t, hit, n: features.length, top: top?.properties.label, source: top?.properties.source, accuracy: top?.properties.accuracy,
+      coords: top?.geometry.coordinates, ms: performance.now() - s });
   }
   if (outPath) fs.writeFileSync(outPath, out.map((o) => JSON.stringify(o)).join('\n') + '\n');
   const n = lines.length;
@@ -70,7 +89,9 @@ if (batchPath) {
   };
   for (const f of features) {
     const [lon, lat] = f.geometry.coordinates;
-    console.log(' ', f.properties.label, f.geometry.coordinates.join(','), f.properties.dataset, cliBias ? `${km(cliBias, { lat, lon }).toFixed(1)} km` : '');
+    const p = f.properties;
+    console.log(' ', p.label, f.geometry.coordinates.join(','), `${p.source}/${p.accuracy ?? '-'}`, p.dataset ?? '', cliBias ? `${km(cliBias, { lat, lon }).toFixed(1)} km` : '');
   }
 }
-await fh.close();
+await addr?.close();
+await rangesFile?.close();

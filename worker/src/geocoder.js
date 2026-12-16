@@ -4,10 +4,13 @@
 //   1. exact key, restricted to the state / ZIP / city the query names
 //   2. otherwise rows whose key starts with the typed key (the user is still typing, or the street is spelled longer)
 //   3. otherwise the optional fallback (Census geocoder)
+// When a ranges blob is given (worker/src/ranges.js), a query that found nothing in steps 1 and 2 is tried against TIGER
+// address ranges (interpolated points) before step 3. See tigerMatches().
 // The bias point (lat/lon) only ranks rows, after the query's own ZIP / city / state matches; it never filters them.
 import { normCity, normCityPlain, addressKey } from './normalize.js';
 import { toStateCode } from './states.js';
 import { formatParts } from './display.js';
+import { rangeKey, interpolate } from './ranges.js';
 
 const EXACT_LIMIT = 5;
 const SUGGEST_LIMIT = 8;
@@ -104,7 +107,20 @@ function feature(r) {
     type: 'Feature',
     geometry: point(r.lon, r.lat),
     properties: {
-      label: d.label, source: 'index', dataset: r.dataset, housenumber: d.housenumber, street: d.street,
+      label: d.label, source: 'index', accuracy: 'point', dataset: r.dataset, housenumber: d.housenumber, street: d.street,
+      city: d.city, state: r.state, postcode: r.zip,
+    },
+  };
+}
+
+// An interpolated result: same shape as an index result, but from a TIGER range, with no dataset.
+function tigerFeature(r, housenumber) {
+  const d = formatParts({ housenumber, street: r.street, city: r.city, state: r.state, zip: r.zip });
+  return {
+    type: 'Feature',
+    geometry: point(Math.round(r.lon * 1e6) / 1e6, Math.round(r.lat * 1e6) / 1e6),
+    properties: {
+      label: d.label, source: 'tiger', accuracy: 'interpolated', housenumber: d.housenumber, street: d.street,
       city: d.city, state: r.state, postcode: r.zip,
     },
   };
@@ -128,7 +144,12 @@ export async function censusFallback(q) {
 // the typed digits or whose normalized city starts with the typed city. Scores keep exact matches first:
 //   ZIP exact 8, ZIP prefix 4 | city exact 4, city prefix 2 | named state 2 | house number: same prefix and suffix as typed 1,
 //   a plain number when the user typed a prefix or suffix 0.5, anything else 0.
-function select(rows, p, bias, strict) {
+//
+// noCityOk (TIGER ranges, 7% of which have no city): a row with an empty city is not rejected by the city filter when the query
+// also names a state and the row is in it (a ZIP match already passes). A query that names only a city rejects such rows,
+// and so does one that names a full ZIP the row does not have: measured, those rows were 24 of the 26 wrong-place answers
+// (5 km or more off) for full addresses.
+function select(rows, p, bias, strict, noCityOk = false) {
   const zip = (p.zip || '').replace(/\D/g, '').slice(0, 5), city = normCity(p.city || '');
   const rc = p.regionName ? normCity(p.regionName) : '';
   const plainCity = normCityPlain(p.city || ''), plainRc = p.regionName ? normCityPlain(p.regionName) : '';
@@ -149,7 +170,8 @@ function select(rows, p, bias, strict) {
       if (m.length) rows = m;
     }
     if (zip || city) {
-      const f = rows.filter((r) => zipPrefix(r) || startsCity(r, city, plainCity));
+      const f = rows.filter((r) => zipPrefix(r) || startsCity(r, city, plainCity)
+        || (noCityOk && p.state && zip.length < 5 && r.state === p.state && info.get(r).c === ''));
       // a short number after the street read as a ZIP ("1447 5 AVE 4904") matches nothing: ignore it
       rows = f.length || zip.length === 5 || city ? f : rows;
     }
@@ -203,11 +225,50 @@ function retries(p) {
   return out;
 }
 
-/** blob: openBlob() result. parser: loadParser() result. fallback: optional async (q) -> features. */
-export function createGeocoder({ blob, parser, fallback }) {
-  /** Returns {features, reads}. bias is {lat, lon} (ranking only) or null. */
+const TIGER_LIMIT = 5;
+const TIGER_BIAS_ONLY_KM = 100; // wide enough for the automatic bias (visitor location rounded to 0.5 degrees)
+const TIGER_DUPLICATE_M = 40; // two interpolated points this close, in the same city and ZIP, are one answer (left/right, overlapping ranges)
+
+/** TIGER interpolation for p (number and street, not partial): up to TIGER_LIMIT features, best first. ranges is an openBlob()
+ *  result over the ranges blob. Candidates are the range rows of the number's hundred block that contain the number with the
+ *  right parity; they go through the same strict filter and score as address rows (select, with noCityOk), then the bias
+ *  distance. A query that names no state, ZIP or city and has no bias gets nothing: a street name like "Main St" exists in
+ *  thousands of towns and any pick would be arbitrary. */
+async function tigerMatches(ranges, p, bias) {
+  const named = p.state || (p.zip || '').replace(/\D/g, '') || p.city || p.regionName;
+  if (!named && !bias) return [];
+  const cands = [];
+  for (const r of await ranges.exact(rangeKey(p.number, p.street))) {
+    const pt = interpolate(r, p.number);
+    if (!pt) continue;
+    // With only a bias point to choose by, the nearest street of that name can be hundreds of km away in a place the user
+    // never meant (measured: 14% of such answers were over 5 km off). Keep only streets near the bias point.
+    if (!named && Math.hypot((pt.lon - bias.lon) * Math.cos((bias.lat * Math.PI) / 180), pt.lat - bias.lat) * 111.195 > TIGER_BIAS_ONLY_KM) continue;
+    cands.push({ ...r, lon: pt.lon, lat: pt.lat, housenumber: String(p.number) });
+  }
+  const kept = [];
+  const kx = Math.cos(((cands[0]?.lat ?? 0) * Math.PI) / 180) * 111195, ky = 111195;
+  for (const r of select(cands, p, bias, true, true)) {
+    const c = normCity(r.city), z = r.zip.slice(0, 5);
+    const dup = kept.some((k) => k.z === z && k.c === c && Math.hypot((k.r.lon - r.lon) * kx, (k.r.lat - r.lat) * ky) < TIGER_DUPLICATE_M);
+    if (dup) continue;
+    const f = tigerFeature(r, String(p.number));
+    if (!f.properties.street) continue; // a placeholder street name ("N/a" in Puerto Rico) that displays as nothing
+    kept.push({ r, c, z, f });
+    if (kept.length === TIGER_LIMIT) break;
+  }
+  return kept.map((k) => k.f);
+}
+
+/** blob: openBlob() result over the address blob. ranges: optional openBlob() result over the ranges blob (parseRangeLine), or an
+ *  async function returning one (opened on first use, so requests the address blob answers never touch it). parser: loadParser()
+ *  result. fallback: optional async (q) -> features. */
+export function createGeocoder({ blob, ranges, parser, fallback }) {
+  const getRanges = typeof ranges === 'function' ? ranges : ranges ? async () => ranges : null;
+  /** Returns {features, reads}. bias is {lat, lon} (ranking only) or null. reads counts block reads of both blobs. */
   return async function geocode(q, bias = null) {
     const reads0 = blob.reads;
+    let rangeReads = 0;
     const p = parseQuery(parser, q);
     const lookup = async (p) => {
       const key = addressKey(p.number, p.street);
@@ -230,9 +291,19 @@ export function createGeocoder({ blob, parser, fallback }) {
       }
     }
     let features = rows.map(feature);
+    // Nothing in the address index, not even suggestions: interpolate from TIGER ranges. (Suggestions come first on purpose: with
+    // the index, a query that only matches by prefix is usually a street still being typed or spelled longer, and an
+    // interpolated point on a different, shorter street name would replace a right answer; see README.)
+    if (!features.length && getRanges && p.number !== null && p.street && !p.partial) {
+      try {
+        const rb = await getRanges();
+        const r0 = rb.reads;
+        try { features = await tigerMatches(rb, p, bias); } finally { rangeReads += rb.reads - r0; }
+      } catch { /* the ranges blob is best effort: a failure leaves the query to the fallback */ }
+    }
     if (!features.length && fallback && p.number !== null && !p.partial) {
       try { features = await fallback(q); } catch { /* fallback is best effort */ }
     }
-    return { features, reads: blob.reads - reads0 };
+    return { features, reads: blob.reads - reads0 + rangeReads };
   };
 }

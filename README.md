@@ -58,7 +58,31 @@ Lookup order in `worker/src/geocoder.js`:
    last one or two street words as the start of the city ("4019 Bentley Pearland"), and a short word after the street
    as the start of a street type or direction ("308 Briarlake Co", "4066 Mercy LA"). The last reading only keeps rows
    with a street word that starts with that fragment.
-4. Otherwise, if enabled, the Census geocoder (`CENSUS_FALLBACK`).
+4. Otherwise, if the ranges blob is configured, TIGER interpolation (below): an estimated point on the street.
+5. Otherwise, if enabled, the Census geocoder (`CENSUS_FALLBACK`).
+
+Steps 1-3 are exactly the lookup of the address blob alone, so a query the address index can answer, even by prefix, is
+answered as before and the ranges blob is not read. (The first design tried interpolation before the prefix suggestions;
+on the 3,000-address truncation sets that replaced 243 right suggestions with a wrong interpolated point, so it was reversed.)
+
+### TIGER interpolation (second blob)
+
+`data/ranges.agb` is a second blob in the same container format: 59.1M lines for 37.1M TIGER/Line `ADDRFEAT` street-side
+ranges, 1.71 GB. A line is `key, from_n, to_n, parity, side, street, city, state, zip, geom`; the key is
+`"<hundred block> <normalized street>"` (`1200 main st`), and a range is written under every hundred block it overlaps.
+`geom` is an encoded polyline. The Worker looks up `rangeKey(number, street)` (`worker/src/ranges.js`), keeps the rows whose
+range contains the number with the right parity, and places the point at the matching fraction of the line, 10 m toward the
+row's side. Rows are filtered and ranked with the same rules as address rows (state, ZIP, city, below); a range with no city
+(7% of rows) is kept if the query names a state and no full ZIP, and the state matches. Points that fall within 40 m of
+a better one in the same city and ZIP (left and right sides, overlapping ranges) are merged. Up to 5 results.
+
+If the query names no state, ZIP or city and there is no bias point, nothing is interpolated: a street such as "Main St"
+exists in thousands of towns and any pick would be arbitrary. (The index step still returns what it has.) With only a
+bias point, a street is interpolated only within 100 km of it; even so, about 9% of those answers are a same-named
+street in the wrong town. A street whose
+name displays as nothing (`N/a`, a placeholder in Puerto Rico) is dropped.
+The ranges blob is opened on the first request that needs it (`RANGES_KEY` in `wrangler.jsonc`; leave it unset to turn
+interpolation off). `X-Range-Reads` counts block reads of both blobs.
 
 The house number is read as a number plus an optional prefix and suffix, shaped like the blob's housenumber field:
 `W6128`, `350B` / `350 B` / `350-B`, `4400-4498`, `21900 1/2` (stored as suffix `12`) and the Wisconsin grid form
@@ -84,9 +108,10 @@ shorter than 3 characters. Feature properties:
 | property | meaning |
 | --- | --- |
 | `label` | display string, e.g. `300 Washington Ave N, Minneapolis, MN 55401` |
-| `source` | `index` (our data) or `census` (fallback) |
+| `source` | `index` (our data), `tiger` (interpolated from a TIGER address range) or `census` (fallback) |
+| `accuracy` | `point` (a real address point, `source` is `index`) or `interpolated` (`source` is `tiger`: a point on the street at the estimated position, typically within 50-200 m). Not present for `census`. Branch on this field |
 | `dataset` | `openaddresses` or `nad`; only when `source` is `index` |
-| `housenumber`, `street`, `city`, `state`, `postcode` | address parts; only when `source` is `index`. `housenumber`, `street` and `city` are in display form (below), `state` and `postcode` as stored |
+| `housenumber`, `street`, `city`, `state`, `postcode` | address parts; only when `source` is `index` or `tiger`. `housenumber`, `street` and `city` are in display form (below), `state` and `postcode` as stored. For `tiger`, `housenumber` is the number as typed and `street`/`city`/`postcode` come from the TIGER range (`city` and `postcode` can be empty) |
 
 Display form (`worker/src/display.js`, USPS style): title case (`McDonald`, `O'Brien`, `US 80`), street types and
 directionals abbreviated (`Ave`, `St`, `N`; not for a street named by a letter: `E St`, `Ave H`), ordinals added to bare
@@ -110,8 +135,10 @@ Behavior to know about:
   named inside `q` does filter. There is no `state` parameter.
 - Prefix matching: `300 washington av` returns suggestions while the user is still typing. A half-typed city or ZIP
   (`300 washington ave n minn`, `... 554`) works too.
-- The optional Census fallback (`CENSUS_FALLBACK=true`) is tried only when the index has no match for a query that has a
-  house number and is not a partial street.
+- TIGER interpolation (`source: tiger`) is tried only when the address index has no match for a query that has a house
+  number and is not a partial street, and needs a state, ZIP, city or bias point (see above).
+- The optional Census fallback (`CENSUS_FALLBACK=true`) is tried only when neither the index nor TIGER has a match for a
+  query that has a house number and is not a partial street.
 - Response headers: `Server-Timing: geocode;dur=<ms>`, `X-Range-Reads: <n>`, the number of R2 range reads this
   request made, and, when a bias was used, `X-Bias: <lat>,<lon>;source=query` (from the URL) or `;source=auto`
   (Cloudflare location; the rounded values used for ranking).
@@ -151,34 +178,47 @@ Run everything from the repo root. Python is run as `uv run --no-project --with 
    The bucket is `addressgeocoder-index`, and the key must match `BLOB_KEY` in `worker/wrangler.jsonc`. The same bucket
    must also hold `model.bin`, the parser model from openaddresses/extracter. Locally `model/model.bin` is `tok-v12` (the
    autocomplete model) and `model/model-general.bin` is the model it replaced; both load with the same wasm.
-7. Deploy the Worker:
+7. Build and upload the TIGER ranges blob (optional; without it the Worker works as before). It needs the address index
+   from step 4 (`data/national_index_v2`, used to give each range a city by ZIP):
+   ```sh
+   uv run python -I tiger/download.py --states ALL                    # ADDRFEAT county zips + state PLACE zips -> data/tiger_raw
+   uv run --no-project --with duckdb --with pyarrow python -I tiger/build_ranges.py --states US   # -> data/tiger_ranges/state=XX/data.parquet
+   uv run --no-project --with duckdb python -I tiger/build_ranges_blob.py                          # -> data/ranges.agb (1.71 GB)
+   uv run --with=awscli aws s3 cp data/ranges.agb s3://<bucket>/ranges-v1.agb --endpoint-url https://<account id>.r2.cloudflarestorage.com
+   ```
+   The key must match `RANGES_KEY` in `worker/wrangler.jsonc`. The current file lacks 8 counties that Census refused to
+   serve: GA 13143, ID 16053, IN 18061, 18079 and 18143, KS 20203, MI 26001 and PR 72151. See `tiger/README.md`.
+8. Deploy the Worker:
    ```sh
    cd worker && wrangler deploy
    ```
 
-Worker settings are in `worker/wrangler.jsonc`: the R2 binding `INDEX`, and the vars `BLOB_KEY`, `ALLOWED_ORIGIN` and
-`CENSUS_FALLBACK`. To publish a new blob without downtime, upload it under a new key and change `BLOB_KEY`.
+Worker settings are in `worker/wrangler.jsonc`: the R2 binding `INDEX`, and the vars `BLOB_KEY`, `RANGES_KEY`, `ALLOWED_ORIGIN` and
+`CENSUS_FALLBACK`. To publish a new blob without downtime, upload it under a new key and change `BLOB_KEY` (or `RANGES_KEY`).
 
-Local testing runs the geocoder against a local blob and a local `model.bin`, without the Worker runtime:
+Local testing runs the geocoder against local blobs and a local `model.bin`, without the Worker runtime:
 
 ```sh
 node worker/test/local.mjs "123 main st" [--lat 44.98 --lon -93.27] [--blob data/addresses.agb] [--model <path to model.bin>]
+                           [--ranges data/ranges.agb | --no-ranges] [--no-index]
 node worker/test/local.mjs --batch queries.jsonl [--out results.jsonl]
 ```
 
-With `--lat`/`--lon` each result is printed with its distance from the bias point. Batch mode reads one
+`data/ranges.agb` is used by default when it exists. `--no-index` replaces the address blob with an empty one, so the TIGER
+path can be tried on addresses the index would answer. With `--lat`/`--lon` each result is printed with its distance from
+the bias point; each result also shows `source/accuracy`. Batch mode reads one
 `{"q","lon","lat","bias_lat","bias_lon"}` object per line (`lon`/`lat` are the expected answer, the bias fields are
 optional) and reports the hit rate (top result within 0.0005 degrees), empty results and average range reads.
 
 ## Repo layout
 
-- `worker/src/`: `index.js` (HTTP routes, caching, CORS), `geocoder.js` (parse, lookup, rank, fallback), `blob.js` (blob
-  reader), `normalize.js` (the shared normalizer), `display.js` (label and field formatting), `parser.js` with `addressparser.wasm` and `addressparser.mjs` (the
+- `worker/src/`: `index.js` (HTTP routes, caching, CORS), `geocoder.js` (parse, lookup, rank, interpolation step, fallback), `blob.js` (blob
+  reader), `ranges.js` (ranges blob line format, polyline decoding, interpolation), `normalize.js` (the shared normalizer), `display.js` (label and field formatting), `parser.js` with `addressparser.wasm` and `addressparser.mjs` (the
   address parser), `states.js`, `playground.js` (the page at `/`).
 - `national/`: `build_national.py`, `build_blob.py`, `normalize_cli.mjs`.
 - `nad/` and `extract_us.sql`: source extraction.
-- `tiger/`: a separate experiment, not yet integrated, that interpolates points from TIGER address ranges. See
-  [tiger/README.md](tiger/README.md).
+- `tiger/`: builds the TIGER ranges blob (`download.py`, `build_ranges.py`, `build_ranges_blob.py`); the Worker reads it
+  with `worker/src/ranges.js`. See [tiger/README.md](tiger/README.md).
 - `data/`: build outputs (untracked).
 
 ## Legacy
@@ -188,6 +228,21 @@ are the original Minnesota-only prototype (about 1,000 gzipped JSON shards). The
 `tiger/` still imports `normalize.py`, so leave that file in place.
 
 ## Known limitations
+
+- TIGER interpolation (measured with the address index switched off, 100 real addresses per state, 5,001 queries per
+  form). Full address (street, city, state, ZIP): 78% get an interpolated point; of those the median error is 46 m, 81% are
+  within 100 m, 98% within 500 m, and 0.1% are in the wrong place (5 km or more off). With only a ZIP, or only a city
+  and state, the same: 77% / 75% answered, median 46 m. With a city but no state, 1% of answers are in another town of that
+  name. With no place at all but a bias point 15-25 km from the address: 86% get a point, median 57 m, but 14% are in the
+  wrong place (the street name exists elsewhere nearer to the bias, or only elsewhere), so a bias is a weak substitute for a place.
+  22% of full addresses get nothing. Of those, 59% have no range under that street's key at all in the hundred block
+  (the street is not in TIGER under that normalized name, or the county is one of the 8 missing), 18% have the key only in
+  other states, 7% have the street but the number is outside every range or has the wrong parity, and 15% have a matching
+  range whose ZIP or city contradicts the query.
+- Puerto Rico is essentially not covered, because its TIGER street names differ from the address sources' (the full-address
+  test found no match for the single PR address it sampled).
+- The 8 counties missing from the ranges blob (see the build steps) have no interpolation.
+- Interpolated points are on the street, 10 m toward the side, not on the building. Results are estimates; check `accuracy`.
 
 - Street-only queries are not supported.
 - Identical addresses in different towns are told apart only by the state, ZIP or city in the query, or ranked by distance from the bias point (`lat`/`lon`, or the visitor's
