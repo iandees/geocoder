@@ -145,11 +145,9 @@ export async function censusFallback(q) {
 //   ZIP exact 8, ZIP prefix 4 | city exact 4, city prefix 2 | named state 2 | house number: same prefix and suffix as typed 1,
 //   a plain number when the user typed a prefix or suffix 0.5, anything else 0.
 //
-// noCityOk (TIGER ranges, 7% of which have no city): a row with an empty city is not rejected by the city filter when the query
-// also names a state and the row is in it (a ZIP match already passes). A query that names only a city rejects such rows,
-// and so does one that names a full ZIP the row does not have: measured, those rows were 24 of the 26 wrong-place answers
-// (5 km or more off) for full addresses.
-function select(rows, p, bias, strict, noCityOk = false) {
+// A row with no city (13% of addresses, 7% of TIGER ranges) passes a query that names a city only on its ZIP: letting it
+// through on the state alone answered "150 Main St Springfield IL" with a street in another town.
+function select(rows, p, bias, strict) {
   const zip = (p.zip || '').replace(/\D/g, '').slice(0, 5), city = normCity(p.city || '');
   const rc = p.regionName ? normCity(p.regionName) : '';
   const plainCity = normCityPlain(p.city || ''), plainRc = p.regionName ? normCityPlain(p.regionName) : '';
@@ -170,8 +168,7 @@ function select(rows, p, bias, strict, noCityOk = false) {
       if (m.length) rows = m;
     }
     if (zip || city) {
-      const f = rows.filter((r) => zipPrefix(r) || startsCity(r, city, plainCity)
-        || (noCityOk && p.state && zip.length < 5 && r.state === p.state && info.get(r).c === ''));
+      const f = rows.filter((r) => zipPrefix(r) || startsCity(r, city, plainCity));
       // a short number after the street read as a ZIP ("1447 5 AVE 4904") matches nothing: ignore it
       rows = f.length || zip.length === 5 || city ? f : rows;
     }
@@ -231,7 +228,7 @@ const TIGER_DUPLICATE_M = 40; // two interpolated points this close, in the same
 
 /** TIGER interpolation for p (number and street, not partial): up to TIGER_LIMIT features, best first. ranges is an openBlob()
  *  result over the ranges blob. Candidates are the range rows of the number's hundred block that contain the number with the
- *  right parity; they go through the same strict filter and score as address rows (select, with noCityOk), then the bias
+ *  right parity; they go through the same strict filter and score as address rows (select), then the bias
  *  distance. A query that names no state, ZIP or city and has no bias gets nothing: a street name like "Main St" exists in
  *  thousands of towns and any pick would be arbitrary. */
 async function tigerMatches(ranges, p, bias) {
@@ -248,7 +245,7 @@ async function tigerMatches(ranges, p, bias) {
   }
   const kept = [];
   const kx = Math.cos(((cands[0]?.lat ?? 0) * Math.PI) / 180) * 111195, ky = 111195;
-  for (const r of select(cands, p, bias, true, true)) {
+  for (const r of select(cands, p, bias, true)) {
     const c = normCity(r.city), z = r.zip.slice(0, 5);
     const dup = kept.some((k) => k.z === z && k.c === c && Math.hypot((k.r.lon - r.lon) * kx, (k.r.lat - r.lat) * ky) < TIGER_DUPLICATE_M);
     if (dup) continue;

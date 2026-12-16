@@ -73,7 +73,7 @@ ranges, 1.71 GB. A line is `key, from_n, to_n, parity, side, street, city, state
 `geom` is an encoded polyline. The Worker looks up `rangeKey(number, street)` (`worker/src/ranges.js`), keeps the rows whose
 range contains the number with the right parity, and places the point at the matching fraction of the line, 10 m toward the
 row's side. Rows are filtered and ranked with the same rules as address rows (state, ZIP, city, below); a range with no city
-(7% of rows) is kept if the query names a state and no full ZIP, and the state matches. Points that fall within 40 m of
+(7% of rows) passes a query that names a city only when its ZIP matches. Points that fall within 40 m of
 a better one in the same city and ZIP (left and right sides, overlapping ranges) are merged. Up to 5 results.
 
 If the query names no state, ZIP or city and there is no bias point, nothing is interpolated: a street such as "Main St"
