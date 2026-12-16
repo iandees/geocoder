@@ -6,11 +6,14 @@
 //   3. otherwise the optional fallback (Census geocoder)
 // When a ranges blob is given (worker/src/ranges.js), a query that found nothing in steps 1 and 2 is tried against TIGER
 // address ranges (interpolated points) before step 3. See tigerMatches().
+// A query WITHOUT a house number is a place-name query ("Springfield, IL", "minneap") when a places blob is given: see places.js.
+// A query with a house number never reads the places blob.
 // The bias point (lat/lon) only ranks rows, after the query's own ZIP / city / state matches; it never filters them.
 import { normCity, normCityPlain, addressKey } from './normalize.js';
 import { toStateCode } from './states.js';
 import { formatParts } from './display.js';
 import { rangeKey, interpolate } from './ranges.js';
+import { placeMatches } from './places.js';
 
 const EXACT_LIMIT = 5;
 const SUGGEST_LIMIT = 8;
@@ -259,14 +262,26 @@ async function tigerMatches(ranges, p, bias) {
 
 /** blob: openBlob() result over the address blob. ranges: optional openBlob() result over the ranges blob (parseRangeLine), or an
  *  async function returning one (opened on first use, so requests the address blob answers never touch it). parser: loadParser()
- *  result. fallback: optional async (q) -> features. */
-export function createGeocoder({ blob, ranges, parser, fallback }) {
+ *  result. fallback: optional async (q) -> features. places: optional openBlob() result over the places blob (parsePlaceLine), or an
+ *  async function returning one; used only for queries without a house number. */
+export function createGeocoder({ blob, ranges, places, parser, fallback }) {
   const getRanges = typeof ranges === 'function' ? ranges : ranges ? async () => ranges : null;
-  /** Returns {features, reads}. bias is {lat, lon} (ranking only) or null. reads counts block reads of both blobs. */
+  const getPlaces = typeof places === 'function' ? places : places ? async () => places : null;
+  /** Returns {features, reads}. bias is {lat, lon} (ranking only) or null. reads counts block reads of all blobs. */
   return async function geocode(q, bias = null) {
     const reads0 = blob.reads;
     let rangeReads = 0;
     const p = parseQuery(parser, q);
+    if (p.number === null && getPlaces) {
+      // no house number: a place name. Best effort like the ranges blob: a failure gives an empty answer, not an error.
+      let features = [], placeReads = 0;
+      try {
+        const pb = await getPlaces();
+        const r0 = pb.reads;
+        try { features = await placeMatches(pb, q, bias); } finally { placeReads = pb.reads - r0; }
+      } catch { /* leave it empty */ }
+      return { features, reads: placeReads };
+    }
     const lookup = async (p) => {
       const key = addressKey(p.number, p.street);
       let rows = [];

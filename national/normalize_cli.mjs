@@ -1,12 +1,13 @@
 // Normalize strings for the index build with the same code the Worker uses at request time.
-// usage: node national/normalize_cli.mjs street|city < in.jsonl > out.jsonl
+// usage: node national/normalize_cli.mjs street|city|cityplain < in.jsonl > out.jsonl
 // stdin: one JSON string per line. stdout: one JSON string per line (the normalized value), in the same order.
+// city = normCity (Saint/Fort/Mount folded to st/ft/mt), cityplain = normCityPlain (as spelled); places/build_places.py uses both.
 import { createInterface } from 'node:readline';
-import { normStreet, normCity } from '../worker/src/normalize.js';
+import { normStreet, normCity, normCityPlain } from '../worker/src/normalize.js';
 
-const fn = { street: normStreet, city: normCity }[process.argv[2]];
+const fn = { street: normStreet, city: normCity, cityplain: normCityPlain }[process.argv[2]];
 if (!fn) {
-  console.error('usage: normalize_cli.mjs street|city');
+  console.error('usage: normalize_cli.mjs street|city|cityplain');
   process.exit(2);
 }
 const out = [];

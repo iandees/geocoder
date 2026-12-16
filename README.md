@@ -1,8 +1,8 @@
 # addressgeocoder
 
-A "cloud native" geocoder for US street addresses. There is no database server: the whole address set is one static
-file in Cloudflare R2, and a small Cloudflare Worker answers each request with one R2 range read. It was built to replace
-Mapbox geocoding for censusreporter.org.
+A "cloud native" geocoder for US street addresses (and, without a house number, US city and town names). There is no database
+server: the whole address set is one static file in Cloudflare R2, and a small Cloudflare Worker answers each request with one
+R2 range read. It was built to replace Mapbox geocoding for censusreporter.org.
 
 Deployed at https://addressgeocoder.93b6cf.workers.dev (open it in a browser for a playground with a map).
 
@@ -61,6 +61,8 @@ Lookup order in `worker/src/geocoder.js`:
 4. Otherwise, if the ranges blob is configured, TIGER interpolation (below): an estimated point on the street.
 5. Otherwise, if enabled, the Census geocoder (`CENSUS_FALLBACK`).
 
+A query with no house number skips all of this and goes to the place lookup (below), if the places blob is configured.
+
 Steps 1-3 are exactly the lookup of the address blob alone, so a query the address index can answer, even by prefix, is
 answered as before and the ranges blob is not read. (The first design tried interpolation before the prefix suggestions;
 on the 3,000-address truncation sets that replaced 243 right suggestions with a wrong interpolated point, so it was reversed.)
@@ -98,6 +100,92 @@ City comparison (`normCity`) treats "City of X", "Town of X", "Village of X", "B
 "X Township" and "X (T)" as X, because sources spell the same place all of these ways. A trailing "City" is kept
 ("Kansas City"). `normCity` is applied to the stored city and the typed one at request time, so no rebuild is needed.
 
+### Place names (third blob)
+
+A query with no house number is a place name: "Springfield, IL", "saint paul", a half-typed "minneap". It is answered from a
+third blob, `data/places.agb` (1.26 MB, 46,153 places, 46,782 lines, 14 blocks, same container as the others), built by
+`places/build_places.py` from US Census Bureau public-domain data:
+
+- the 2026 Gazetteer national files for places (incorporated places and CDPs) and county subdivisions
+  (`https://www2.census.gov/geo/docs/maps-data/data/gazetteer/2026_Gazetteer/2026_Gaz_place_national.zip` and
+  `.../2026_Gaz_cousubs_national.zip`): name, FUNCSTAT, land area, internal point;
+- population from the ACS 2024 5-year estimates, table B01003, column B01003_E001, taken from the table-based summary file
+  `https://www2.census.gov/programs-surveys/acs/summary_file/2024/table-based-SF/data/5YRData/acsdt5y2024-b01003.dat`
+  (all geographies in one file, joined on the Gazetteer's GEOIDFQ). The ACS API (`api.census.gov`) now redirects every
+  request to a "missing key" page, so it is not used. 59 of 46,153 places have no estimate; their population is left empty.
+
+Rows: every place, plus county subdivisions with FUNCSTAT A (the functioning towns and townships of New England, NY, NJ, PA,
+the Midwest). A subdivision with the same normalized name as a place of the same state and a point within 5 km is the same
+community, and only the place is kept (2,312 of them; this keeps the place's population, which is often much smaller than the
+town's: "Islip CDP" 17k stands for "Islip town" 339k). Census suffixes are stripped from the name and kept as `kind`
+(`Springfield city` is Springfield, kind `city`; `Scio township`, `Amherst Town city` (Massachusetts), `Nashville-Davidson
+metropolitan government (balance)` is Nashville, `Urban Honolulu CDP` is Honolulu; kinds: city, town, village, borough, township,
+municipality, plantation, cdp, comunidad, zona urbana). A line is `key, name, state, kind, geoid, population, land_km2, lon,
+lat`; `geoid` is in the Census Reporter form, `16000US<7-digit place GEOID>` for a place and `06000US<10-digit>` for a county
+subdivision. A place is written under every distinct key among `normCity(name)` ("st paul"), `normCityPlain(name)` (as spelled)
+and the plain key with st / ft / mt spelled out ("saint paul": the Gazetteer spells it "St. Paul", and the half-typed "sain"
+should find it). Lines are sorted by key and, within a key, by population descending.
+
+The lookup is `worker/src/places.js`, used when the parser finds no house number and the places blob is configured
+(`PLACES_KEY`). It does not use the address parser's output beyond that test:
+
+1. A trailing ZIP is ignored. Any other digit means it is not a place query (street names have digits).
+2. A trailing state, as a code or a name, with or without a comma ("Springfield, IL", "springfield illinois", "portland or",
+   "new york new york"; the longest state suffix is taken), is split off and filters the results. The whole text is always
+   tried as a name too (so "Kansas City", "Oregon City", "New York", "Washington" work, and "West Virginia", which reads as a
+   state alone, finds nothing). A trailing "USA" is ignored.
+3. Street guard: if the last word is a street type (`st`, `ave`, `blvd`, `ct`, `way`, `loop`, ... about 40 words), only a place
+   with exactly that name is returned, so "main st" or "university ave" do not return a town.
+4. Both spellings of the typed name (`normCity`, folding Saint/Fort/Mount, and as typed) are looked up as key prefixes (one
+   or two reads of the same one or two blocks), merged and de-duplicated by geoid.
+5. Ranking: a place whose name equals the typed name comes before a longer name that starts with it ("Chicago" before "Chicago
+   Heights"). Then `score = ln(1 + population) - ln(1 + km / 50)`, highest first, where `km` is the distance to the bias point
+   (the distance term is 0 without a bias). At most 8 results.
+
+Why this formula: with no bias it is population order ("springfield" lists Springfield MO, MA, IL). The log distance term says
+roughly that 10 times the people is worth being 10 times farther away. Measured on 6 hand cases that need different answers
+(Portland with a bias in Maine must give ME and in Kansas OR; Springfield with a bias in Massachusetts MA and in Illinois IL;
+"chicago" typed in Minneapolis IL; Columbus with a bias in Georgia GA), and on how often a big city typed far from the bias is
+still first (300 of the most populous places, each with the bias at another top-2000 place 300 km or more away), and how often a
+place is first when the bias is 0.2 degrees (about 22 km) away (1,000 of the 2,000 most populous):
+
+| bias term | hand cases right | far bias, top-300 still first | near bias (0.2 deg) first |
+| --- | --- | --- | --- |
+| none (population only) | 2 / 6 | 94.0% | 78.5% |
+| `0.5 * ln(1 + km/50)` | 4 / 6 | 91.3% | 92.0% |
+| `1 * ln(1 + km/50)` (used) | 6 / 6 | 90.0% | 96.5% |
+| `2 * ln(1 + km/50)` | 6 / 6 | 83.7% | 98.7% |
+| `4 * ln(1 + km/50)` | 5 / 6 | 68.0% | 99.1% |
+| `1 * ln(1 + km/10)` | 6 / 6 | 89.3% | 98.0% |
+| `1 * ln(1 + km/200)` | 5 / 6 | 90.7% | 93.5% |
+| nearest first (population ignored) | 5 / 6 | 87.7% | 89.8% |
+
+The weight 1 is the smallest that gets all six hand cases right; a larger one lets a hamlet near the user beat a big city the user
+is plainly typing. (These figures come from a script that repeats the ranking on the candidate lists, so they differ slightly
+from the lookup test below.)
+
+Measured on the blob's own rows (the 2,000 most populous places, and 2,000 random others), the right place (by geoid) is the top
+result for "Name, ST" 97.9% / 89.2% of the time (the misses are a township or CDP of the same name and state: the label is right
+100% / 99.9%), and in the top 5 99.6% / 98.1%. For the bare name with no bias it is first 79.7% / 52.4% (many places share a
+name; for the random group it is listed at all, in 8 results, 85.7%), and with a bias 0.2 degrees away 97.0% / 71.5% first.
+Type-ahead with no state: first 4 letters 39% / 14% first (bias 0.2 degrees away: 69% / 32%), first 6 letters 54% / 29% (78% / 47%),
+all but the last 2 letters 70% / 42% (91% / 60%); the right place is in the top 5 for 76-94% (top group) and 40-68% (random group)
+without a bias.
+
+Properties of a place feature: `label` (`Springfield, IL`), `source: "places"`, `accuracy: "place"`, `name`, `state`, `kind`,
+`geoid`, `population` (omitted if unknown). The point is the internal point of the place. There is no `housenumber`, `street`
+or `postcode`.
+
+Rebuild (needs `node`; no other packages; raw downloads are kept in `data/places_raw/`, so a second run does not fetch again):
+
+```sh
+uv run --no-project python -I places/build_places.py          # -> data/places.agb (1.26 MB)
+uv run --with=awscli aws s3 cp data/places.agb s3://<bucket>/places-v1.agb --endpoint-url https://<account id>.r2.cloudflarestorage.com
+```
+
+The key must match `PLACES_KEY` in `worker/wrangler.jsonc`; leave it unset to turn place lookup off. The blob is opened on the
+first request without a house number; `X-Range-Reads` counts its block reads too.
+
 ## API
 
 `GET /v1/geocode?q=<text>[&lat=<deg>&lon=<deg>]`
@@ -107,9 +195,10 @@ shorter than 3 characters. Feature properties:
 
 | property | meaning |
 | --- | --- |
-| `label` | display string, e.g. `300 Washington Ave N, Minneapolis, MN 55401` |
-| `source` | `index` (our data), `tiger` (interpolated from a TIGER address range) or `census` (fallback) |
-| `accuracy` | `point` (a real address point, `source` is `index`) or `interpolated` (`source` is `tiger`: a point on the street at the estimated position, typically within 50-200 m). Not present for `census`. Branch on this field |
+| `label` | display string, e.g. `300 Washington Ave N, Minneapolis, MN 55401`, or `Springfield, IL` for a place |
+| `source` | `index` (our data), `tiger` (interpolated from a TIGER address range), `places` (a city, town or other place name) or `census` (fallback) |
+| `accuracy` | `point` (a real address point, `source` is `index`), `interpolated` (`source` is `tiger`: a point on the street at the estimated position, typically within 50-200 m) or `place` (`source` is `places`: the internal point of a city, town, township or CDP, not an address). Not present for `census`. Branch on this field |
+| `name`, `kind`, `geoid`, `population` | only when `source` is `places`. `name` is the name without Census suffixes, `kind` is `city`, `town`, `village`, `borough`, `township`, `municipality`, `plantation`, `cdp`, `comunidad` or `zona urbana`, `geoid` is the Census Reporter form (`16000US1772000` for a place, `06000US...` for a county subdivision), `population` the ACS 5-year estimate (absent if unknown). `state` is also set |
 | `dataset` | `openaddresses` or `nad`; only when `source` is `index` |
 | `housenumber`, `street`, `city`, `state`, `postcode` | address parts; only when `source` is `index` or `tiger`. `housenumber`, `street` and `city` are in display form (below), `state` and `postcode` as stored. For `tiger`, `housenumber` is the number as typed and `street`/`city`/`postcode` come from the TIGER range (`city` and `postcode` can be empty) |
 
@@ -126,7 +215,8 @@ Census fallback features carry only `label` and `source`.
 
 Behavior to know about:
 
-- A house number is required. Street-only queries return nothing, by design.
+- Without a house number the query is a place name (see "Place names"); a street-only query ("main st") returns nothing, by
+  design. A query with a house number never reads the places blob and is answered exactly as before.
 - `lat` and `lon` (decimal degrees) are an optional bias point. Both are required together; if either is present and the
   pair is not finite numbers with lat in [-90, 90] and lon in [-180, 180], the response is 400 with an `error` field.
   Without them, US visitors get a bias from Cloudflare's approximate location (`request.cf.latitude` / `longitude`),
@@ -188,23 +278,28 @@ Run everything from the repo root. Python is run as `uv run --no-project --with 
    ```
    The key must match `RANGES_KEY` in `worker/wrangler.jsonc`. The current file lacks 8 counties that Census refused to
    serve: GA 13143, ID 16053, IN 18061, 18079 and 18143, KS 20203, MI 26001 and PR 72151. See `tiger/README.md`.
-8. Deploy the Worker:
+8. Build and upload the places blob (optional; see "Place names"): `places/build_places.py`, then copy `data/places.agb` to R2 as
+   `places-v1.agb` as in step 6.
+9. Deploy the Worker:
    ```sh
    cd worker && wrangler deploy
    ```
 
-Worker settings are in `worker/wrangler.jsonc`: the R2 binding `INDEX`, and the vars `BLOB_KEY`, `RANGES_KEY`, `ALLOWED_ORIGIN` and
-`CENSUS_FALLBACK`. To publish a new blob without downtime, upload it under a new key and change `BLOB_KEY` (or `RANGES_KEY`).
+Worker settings are in `worker/wrangler.jsonc`: the R2 binding `INDEX`, and the vars `BLOB_KEY`, `RANGES_KEY`, `PLACES_KEY`,
+`ALLOWED_ORIGIN` and `CENSUS_FALLBACK`. To publish a new blob without downtime, upload it under a new key and change `BLOB_KEY`
+(or `RANGES_KEY`, `PLACES_KEY`). The response cache name (`addressgeocoder-geojson-v12` in `index.js`) is bumped when response
+shapes change, so a deploy does not serve day-old cached answers.
 
 Local testing runs the geocoder against local blobs and a local `model.bin`, without the Worker runtime:
 
 ```sh
 node worker/test/local.mjs "123 main st" [--lat 44.98 --lon -93.27] [--blob data/addresses.agb] [--model <path to model.bin>]
-                           [--ranges data/ranges.agb | --no-ranges] [--no-index]
+                           [--ranges data/ranges.agb | --no-ranges] [--places data/places.agb | --no-places] [--no-index]
 node worker/test/local.mjs --batch queries.jsonl [--out results.jsonl]
 ```
 
-`data/ranges.agb` is used by default when it exists. `--no-index` replaces the address blob with an empty one, so the TIGER
+`data/ranges.agb` and `data/places.agb` are used by default when they exist (a place result also prints its kind, geoid and
+population). `--no-index` replaces the address blob with an empty one, so the TIGER
 path can be tried on addresses the index would answer. With `--lat`/`--lon` each result is printed with its distance from
 the bias point; each result also shows `source/accuracy`. Batch mode reads one
 `{"q","lon","lat","bias_lat","bias_lon"}` object per line (`lon`/`lat` are the expected answer, the bias fields are
@@ -216,6 +311,8 @@ optional) and reports the hit rate (top result within 0.0005 degrees), empty res
   reader), `ranges.js` (ranges blob line format, polyline decoding, interpolation), `normalize.js` (the shared normalizer), `display.js` (label and field formatting), `parser.js` with `addressparser.wasm` and `addressparser.mjs` (the
   address parser), `states.js`, `playground.js` (the page at `/`).
 - `national/`: `build_national.py`, `build_blob.py`, `normalize_cli.mjs`.
+- `places/`: `build_places.py`, which builds the places blob from the Census Gazetteer and ACS (the Worker reads it with
+  `worker/src/places.js`).
 - `nad/` and `extract_us.sql`: source extraction.
 - `tiger/`: builds the TIGER ranges blob (`download.py`, `build_ranges.py`, `build_ranges_blob.py`); the Worker reads it
   with `worker/src/ranges.js`. See [tiger/README.md](tiger/README.md).
@@ -244,7 +341,16 @@ are the original Minnesota-only prototype (about 1,000 gzipped JSON shards). The
 - The 8 counties missing from the ranges blob (see the build steps) have no interpolation.
 - Interpolated points are on the street, 10 m toward the side, not on the building. Results are estimates; check `accuracy`.
 
-- Street-only queries are not supported.
+- Street-only queries are not supported (they return nothing, or a place if one has exactly that name: "broadway" returns the
+  small towns called Broadway). A half-typed street word with no street type ("universi") returns places that start with it.
+- Places: a county subdivision with a large population (Illinois, Indiana and Ohio townships hold whole suburbs: Maine
+  township IL 137k, Washington township IN 138k) outranks smaller cities of the same name, and several subdivisions of one state
+  can share a label ("Washington, PA" is dozens of townships; use `geoid` to tell them apart; the county is not in the data).
+  A subdivision that duplicates a place is dropped and takes the place's smaller population. Only a trailing state is read, and
+  only whole (`il`, `illinois`; not `ill`). "St. Louis" is also found as "saint louis", but a first word typed half
+  ("sain lou") finds nothing. Names are the Census names: no "Twin Cities", no neighborhoods, no counties. 59 places have no
+  population estimate, and the ACS 2024 population is paired with the 2026 Gazetteer, so a place created in between has none.
+  With at most 8 results, a common name ("Washington", "Franklin", 100+ places) is not fully listed.
 - Identical addresses in different towns are told apart only by the state, ZIP or city in the query, or ranked by distance from the bias point (`lat`/`lon`, or the visitor's
   approximate location). With no bias the order among them is arbitrary but stable.
 - About 91,000 groups of the same address 0.5-2 km apart are kept as separate points.

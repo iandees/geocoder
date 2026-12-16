@@ -1,7 +1,10 @@
 // Local test of the geocoder against the real blob, with file-backed I/O and no Worker runtime.
-//   node worker/test/local.mjs "<query>" [--lat <n> --lon <n>] [--blob path] [--model path] [--ranges path | --no-ranges] [--no-index]
+//   node worker/test/local.mjs "<query>" [--lat <n> --lon <n>] [--blob path] [--model path] [--ranges path | --no-ranges]
+//                              [--places path | --no-places] [--no-index]
 //   node worker/test/local.mjs --batch queries.jsonl [--blob path] [--out results.jsonl] [same options]
 //     --ranges path   TIGER ranges blob; default data/ranges.agb if that file exists. --no-ranges turns interpolation off.
+//     --places path   places blob (city / town names, for queries without a house number); default data/places.agb if that
+//                     file exists. --no-places turns place lookup off.
 //     --no-index      replace the address blob with an empty one, to measure the TIGER path alone on real addresses.
 //     queries.jsonl: one {"q", "lon", "lat", "bias_lat", "bias_lon"} per line; lon/lat are the expected answer, the bias
 //     fields are optional. A query is a hit when the top feature is within 0.0005 degrees of lon/lat.
@@ -9,6 +12,7 @@
 import fs from 'node:fs';
 import { openBlob } from '../src/blob.js';
 import { parseRangeLine } from '../src/ranges.js';
+import { parsePlaceLine } from '../src/places.js';
 import { loadParser } from '../src/parser.js';
 import { createGeocoder } from '../src/geocoder.js';
 
@@ -19,6 +23,9 @@ const noIndex = flag('--no-index');
 const noRanges = flag('--no-ranges');
 const rangesArg = opt('--ranges', null);
 const rangesPath = noRanges ? null : rangesArg ?? (fs.existsSync('data/ranges.agb') ? 'data/ranges.agb' : null);
+const noPlaces = flag('--no-places');
+const placesArg = opt('--places', null);
+const placesPath = noPlaces ? null : placesArg ?? (fs.existsSync('data/places.agb') ? 'data/places.agb' : null);
 const blobPath = opt('--blob', 'data/addresses.agb');
 const modelPath = opt('--model', 'model/model.bin');
 const batchPath = opt('--batch', null);
@@ -53,9 +60,12 @@ const blob = noIndex
   : await openBlob(addr.readRange);
 const rangesFile = rangesPath ? await fileReader(rangesPath) : null;
 const ranges = rangesFile ? await openBlob(rangesFile.readRange, parseRangeLine) : null;
-const geocode = createGeocoder({ blob, ranges, parser, fallback: null });
+const placesFile = placesPath ? await fileReader(placesPath) : null;
+const places = placesFile ? await openBlob(placesFile.readRange, parsePlaceLine) : null;
+const geocode = createGeocoder({ blob, ranges, places, parser, fallback: null });
 console.error(`opened ${noIndex ? 'no address index' : blobPath}: ${blob.rows} rows, ${blob.blocks} blocks; `
-  + `ranges ${rangesPath ?? 'off'}${ranges ? ` (${ranges.rows} rows)` : ''}; ${(performance.now() - t0).toFixed(0)} ms`);
+  + `ranges ${rangesPath ?? 'off'}${ranges ? ` (${ranges.rows} rows)` : ''}; `
+  + `places ${placesPath ?? 'off'}${places ? ` (${places.rows} rows)` : ''}; ${(performance.now() - t0).toFixed(0)} ms`);
 
 if (batchPath) {
   const lines = fs.readFileSync(batchPath, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
@@ -90,8 +100,10 @@ if (batchPath) {
   for (const f of features) {
     const [lon, lat] = f.geometry.coordinates;
     const p = f.properties;
-    console.log(' ', p.label, f.geometry.coordinates.join(','), `${p.source}/${p.accuracy ?? '-'}`, p.dataset ?? '', cliBias ? `${km(cliBias, { lat, lon }).toFixed(1)} km` : '');
+    const place = p.source === 'places' ? `${p.kind} ${p.geoid} pop ${p.population ?? '?'}` : '';
+    console.log(' ', p.label, f.geometry.coordinates.join(','), `${p.source}/${p.accuracy ?? '-'}`, p.dataset ?? '', place, cliBias ? `${km(cliBias, { lat, lon }).toFixed(1)} km` : '');
   }
 }
 await addr?.close();
 await rangesFile?.close();
+await placesFile?.close();

@@ -1,7 +1,9 @@
 // Address geocoder Worker: HTTP layer. The geocoding itself is in geocoder.js; the data is one blob in R2 (blob.js).
 //   GET /v1/geocode?q=<text>[&lat=<deg>&lon=<deg>]  ->  GeoJSON FeatureCollection of Point features (application/geo+json)
-//   properties: label, source ('index' | 'tiger' | 'census'), accuracy ('point' | 'interpolated'; not for census), and for
+//   properties: label, source ('index' | 'tiger' | 'places' | 'census'), accuracy ('point' | 'interpolated' | 'place'; not for census), and for
 //   index matches dataset ('openaddresses' | 'nad'); housenumber, street, city, state, postcode (index and tiger)
+//   A query without a house number is a place name ("Springfield, IL", "minneap"): source 'places', accuracy 'place', and
+//   properties name, state, kind, geoid (Census Reporter form, e.g. 16000US1767000), population (if known); no street or postcode.
 // A bias point (?lat=&lon=, or Cloudflare's approximate location for US visitors) only ranks results, nearest first, after
 // the ZIP / city / state the query names; a query that names those is filtered by them, and the bias never excludes anything.
 // The point actually used is reported in the X-Bias header.
@@ -11,6 +13,7 @@ import { cache } from 'hono/cache';
 import wasmModule from './addressparser.wasm';
 import { openBlob } from './blob.js';
 import { parseRangeLine } from './ranges.js';
+import { parsePlaceLine } from './places.js';
 import { loadParser } from './parser.js';
 import { createGeocoder, censusFallback } from './geocoder.js';
 import { PLAYGROUND_HTML } from './playground.js';
@@ -72,6 +75,16 @@ async function getRanges(env) {
   return rangesReady;
 }
 
+// The places blob (city / town names, places.js), opened on the first request without a house number. Off unless PLACES_KEY is
+// set. Same rule as above: a finished object only, never a pending promise at module level.
+let placesReady;
+async function getPlaces(env) {
+  if (placesReady) return placesReady;
+  const b = await openBlob(r2Reader(env, env.PLACES_KEY), parsePlaceLine);
+  placesReady ??= b;
+  return placesReady;
+}
+
 // Built once per isolate (finished object only, see above); a failed build is retried on the next request.
 let geocoderReady;
 async function getGeocoder(env) {
@@ -80,7 +93,8 @@ async function getGeocoder(env) {
     openBlob(r2Reader(env, env.BLOB_KEY)),
     r2Get(env, 'model.bin').then((m) => loadParser(wasmModule, new Uint8Array(m))),
   ]);
-  geocoderReady ??= createGeocoder({ blob, ranges: env.RANGES_KEY ? () => getRanges(env) : null, parser, fallback: env.CENSUS_FALLBACK === 'true' ? censusFallback : null });
+  geocoderReady ??= createGeocoder({ blob, ranges: env.RANGES_KEY ? () => getRanges(env) : null,
+    places: env.PLACES_KEY ? () => getPlaces(env) : null, parser, fallback: env.CENSUS_FALLBACK === 'true' ? censusFallback : null });
   return geocoderReady;
 }
 
@@ -98,7 +112,7 @@ v1.get(
   '/geocode',
   // an explicit lat/lon is already in the URL; the automatic (Cloudflare) bias is not, so it goes in the cache key
   cache({
-    cacheName: 'addressgeocoder-geojson-v11',
+    cacheName: 'addressgeocoder-geojson-v12',
     cacheControl: 'public, max-age=86400',
     keyGenerator: (c) => {
       const b = getBias(c);

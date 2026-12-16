@@ -84,13 +84,17 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
   border: 2px solid var(--accent-text); box-shadow: 0 0 0 1px var(--accent); cursor: pointer; padding: 0;
 }
 .marker.active { width: 22px; height: 22px; background: var(--error); box-shadow: 0 0 0 2px var(--error); }
+.marker.place { border-radius: 3px; background: var(--panel); border: 3px solid var(--accent); box-shadow: 0 0 0 1px var(--accent-text); }
+.marker.place.active { background: var(--error); border-color: var(--accent-text); }
+.tag { display: inline-block; margin-right: 6px; padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; font-size: 0.72rem; color: var(--text); background: var(--panel); }
+.tag.place { border-color: var(--accent); color: var(--accent); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 </style>
 </head>
 <body>
 <header>
   <h1>Address geocoder playground</h1>
-  <p>Search US addresses from OpenAddresses and the National Address Database.</p>
+  <p>Search US addresses from OpenAddresses and the National Address Database, and US cities and towns from the Census Bureau.</p>
 </header>
 <main>
   <section class="side" aria-label="Search">
@@ -106,7 +110,7 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     </div>
     <div class="examples" id="examples"><span>Try:</span></div>
     <div class="stats" id="stats" aria-live="polite"></div>
-    <div class="status" id="status" role="status">Type a house number and street to search.</div>
+    <div class="status" id="status" role="status">Type a house number and street, or a city or town name.</div>
     <ul id="results" role="listbox" aria-label="Results"></ul>
     <details id="rawpanel">
       <summary>Raw response</summary>
@@ -121,7 +125,7 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <script>
 (function () {
-  var EXAMPLES = ['300 Washington Ave N Minneapolis MN', '350 5th Ave New York NY 10118', '1600 Pennsylvania Ave NW Washington', '450 lak'];
+  var EXAMPLES = ['300 Washington Ave N Minneapolis MN', '350 5th Ave New York NY 10118', '1600 Pennsylvania Ave NW Washington', '450 lak', 'Springfield, IL', 'minneap'];
   var $ = function (id) { return document.getElementById(id); };
   var qEl = $('q'), biasEl = $('bias'), biasClearEl = $('biasclear'), statusEl = $('status'), listEl = $('results'), statsEl = $('stats');
   var urlEl = $('url'), rawEl = $('raw');
@@ -201,6 +205,22 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     qEl.removeAttribute('aria-activedescendant');
   }
 
+  // A place is a town, not a building: zoom to a level that shows it (bigger places farther out); an address gets street level.
+  function zoomFor(f) {
+    var p = f.properties || {};
+    if (p.accuracy !== 'place') return 16;
+    var pop = p.population || 0;
+    return pop >= 1000000 ? 9 : pop >= 250000 ? 10 : pop >= 50000 ? 11 : pop >= 5000 ? 12 : 13;
+  }
+  function describe(p) {
+    if (p.source === 'census') return { tag: 'Census', text: 'Census fallback' };
+    if (p.source === 'places') {
+      return { tag: 'Place', text: (p.kind || 'place') + (p.population ? ' \\u00b7 population ' + p.population.toLocaleString() : '') + (p.geoid ? ' \\u00b7 ' + p.geoid : '') };
+    }
+    if (p.source === 'tiger') return { tag: 'Interpolated', text: 'Estimated position on the street (TIGER address range)' };
+    return { tag: 'Index', text: p.dataset === 'nad' ? 'National Address Database' : p.dataset === 'openaddresses' ? 'OpenAddresses' : (p.dataset || '') };
+  }
+
   function setActive(i, fly) {
     if (active >= 0 && markers[active]) markers[active].getElement().classList.remove('active');
     var items = listEl.children;
@@ -210,7 +230,7 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     qEl.setAttribute('aria-activedescendant', 'r' + i);
     if (markers[i]) markers[i].getElement().classList.add('active');
     items[i].scrollIntoView({ block: 'nearest' });
-    if (fly && map) map.flyTo({ center: features[i].geometry.coordinates, zoom: Math.max(map.getZoom(), 16), essential: true });
+    if (fly && map) map.flyTo({ center: features[i].geometry.coordinates, zoom: features[i].properties && features[i].properties.accuracy === 'place' ? zoomFor(features[i]) : Math.max(map.getZoom(), 16), essential: true });
   }
 
   function render(fc) {
@@ -223,7 +243,9 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
       li.id = 'r' + i; li.tabIndex = -1; li.setAttribute('role', 'option'); li.setAttribute('aria-selected', 'false');
       var label = document.createElement('span'); label.className = 'label'; label.textContent = p.label || '(no label)';
       var meta = document.createElement('span'); meta.className = 'meta';
-      meta.textContent = p.source === 'census' ? 'Census fallback' : 'Index' + (p.dataset ? ' \\u00b7 ' + (p.dataset === 'nad' ? 'National Address Database' : p.dataset === 'openaddresses' ? 'OpenAddresses' : p.dataset) : '');
+      var d = describe(p);
+      var tag = document.createElement('span'); tag.className = 'tag' + (p.accuracy === 'place' ? ' place' : ''); tag.textContent = d.tag;
+      meta.appendChild(tag); meta.appendChild(document.createTextNode(d.text));
       li.appendChild(label); li.appendChild(meta);
       li.addEventListener('click', function () { setActive(i, true); qEl.focus(); });
       li.addEventListener('mouseenter', function () { if (markers[i]) markers[i].getElement().classList.add('active'); });
@@ -231,15 +253,16 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
       listEl.appendChild(li);
       if (map) {
         var el = document.createElement('button');
-        el.type = 'button'; el.className = 'marker'; el.setAttribute('aria-label', p.label || 'Result ' + (i + 1)); el.tabIndex = -1;
+        el.type = 'button'; el.className = 'marker' + (p.accuracy === 'place' ? ' place' : ''); el.setAttribute('aria-label', p.label || 'Result ' + (i + 1)); el.tabIndex = -1;
         el.addEventListener('click', function (e) { e.stopPropagation(); setActive(i, true); });
         markers.push(new maplibregl.Marker({ element: el }).setLngLat(f.geometry.coordinates).addTo(map));
         bounds.extend(f.geometry.coordinates);
       }
     });
     qEl.setAttribute('aria-expanded', features.length ? 'true' : 'false');
-    if (map && features.length === 1) map.flyTo({ center: features[0].geometry.coordinates, zoom: 16, essential: true });
-    else if (map && features.length) map.fitBounds(bounds, { padding: 60, maxZoom: 16, duration: 600 });
+    var allPlaces = features.length > 0 && features.every(function (f) { return f.properties && f.properties.accuracy === 'place'; });
+    if (map && features.length === 1) map.flyTo({ center: features[0].geometry.coordinates, zoom: zoomFor(features[0]), essential: true });
+    else if (map && features.length) map.fitBounds(bounds, { padding: 60, maxZoom: allPlaces ? 11 : 16, duration: 600 });
   }
 
   var timer = null, controller = null, seq = 0;
@@ -249,7 +272,7 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     if (controller) controller.abort();
     if (q.length < 3) {
       seq++; controller = null; clearResults(); statsEl.textContent = '';
-      setStatus('Type a house number and street to search.', false);
+      setStatus('Type a house number and street, or a city or town name.', false);
       return;
     }
     var params = new URLSearchParams({ q: q });

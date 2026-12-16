@@ -9,6 +9,7 @@
     "ALLOWED_ORIGIN": "https://censusreporter.org",
     "CENSUS_FALLBACK": "true",
     "BLOB_KEY": "addresses-v1.agb",
-    "RANGES_KEY": "ranges-v1.agb"
+    "RANGES_KEY": "ranges-v1.agb",
+    "PLACES_KEY": "places-v1.agb"
   }
 }
