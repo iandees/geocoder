@@ -76,7 +76,7 @@ v1.get(
   '/geocode',
   // an explicit lat/lon is already in the URL; the automatic (Cloudflare) bias is not, so it goes in the cache key
   cache({
-    cacheName: 'addressgeocoder-geojson-v9',
+    cacheName: 'addressgeocoder-geojson-v10',
     cacheControl: 'public, max-age=86400',
     keyGenerator: (c) => {
       const b = getBias(c);

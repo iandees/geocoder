@@ -13,8 +13,8 @@ curl 'https://addressgeocoder.93b6cf.workers.dev/v1/geocode?q=300+Washington+Ave
 ```json
 {"type":"FeatureCollection","features":[{"type":"Feature",
   "geometry":{"type":"Point","coordinates":[-93.272576,44.984964]},
-  "properties":{"label":"300 Washington Avenue North, Minneapolis, MN 55401","source":"index","dataset":"openaddresses",
-    "housenumber":"300","street":"Washington Avenue North","city":"Minneapolis","state":"MN","postcode":"55401"}}]}
+  "properties":{"label":"300 Washington Ave N, Minneapolis, MN 55401","source":"index","dataset":"openaddresses",
+    "housenumber":"300","street":"Washington Ave N","city":"Minneapolis","state":"MN","postcode":"55401"}}]}
 ```
 
 That response also carried the headers `Server-Timing: geocode;dur=606` and `X-Range-Reads: 1`.
@@ -49,14 +49,30 @@ There is one normalizer, `worker/src/normalize.js`. The Worker uses it per reque
 
 Lookup order in `worker/src/geocoder.js`:
 
-1. Exact key, restricted to the state, ZIP and city named in the query. Up to 5 results.
+1. Exact key, restricted to the state, ZIP and city named in the query. Up to 5 results. The ZIP and city may still be
+   being typed: a row passes if its ZIP starts with the typed digits or its city starts with the typed city.
 2. Otherwise, rows whose key starts with the typed key (prefix matching, for type-ahead and for streets spelled longer
    than typed). Up to 8 results.
-3. Otherwise, if enabled, the Census geocoder (`CENSUS_FALLBACK`).
+3. Otherwise the same lookup again with the query read differently, for the cases where the parser split it in the wrong
+   place: a two-letter region as the last word of the street, a lone direction taken as the city ("183 W 1530 N"), the
+   last one or two street words as the start of the city ("4019 Bentley Pearland"), and a short word after the street
+   as the start of a street type or direction ("308 Briarlake Co", "4066 Mercy LA"). The last reading only keeps rows
+   with a street word that starts with that fragment.
+4. Otherwise, if enabled, the Census geocoder (`CENSUS_FALLBACK`).
 
-Rows are ranked by a score (ZIP match 8, city match 4, named-state match 2, plain house number 0.5), then, if there is
-a bias point, by distance from it (nearest first, squared equirectangular distance), then by blob order. The bias never
-removes a row.
+The house number is read as a number plus an optional prefix and suffix, shaped like the blob's housenumber field:
+`W6128`, `350B` / `350 B` / `350-B`, `4400-4498`, `21900 1/2` (stored as suffix `12`) and the Wisconsin grid form
+`N20 W29504` (prefix `n`, suffix `w29504`). The key uses the number only. The parser often splits the grid form
+(`N61` + street `W` + `28160`, or `W293 S` + street `2663 ...`); `joinGridNumber` in `geocoder.js` puts it back together.
+
+Rows are ranked by a score: ZIP exact 8 (a typed ZIP prefix 4), city exact 4 (a typed city prefix 2), named-state match 2,
+and house number 1 if the row's prefix and suffix are what was typed, 0.5 for a plain number when something was typed, 0
+for a row with a prefix or suffix that was not typed. Ties go by distance from the bias point if there is one (nearest
+first, squared equirectangular distance), then by blob order. The bias never removes a row.
+
+City comparison (`normCity`) treats "City of X", "Town of X", "Village of X", "Borough of X", "Township of X", "X Twp",
+"X Township" and "X (T)" as X, because sources spell the same place all of these ways. A trailing "City" is kept
+("Kansas City"). `normCity` is applied to the stored city and the typed one at request time, so no rebuild is needed.
 
 ## API
 
@@ -67,10 +83,19 @@ shorter than 3 characters. Feature properties:
 
 | property | meaning |
 | --- | --- |
-| `label` | display string, e.g. `300 Washington Avenue North, Minneapolis, MN 55401` |
+| `label` | display string, e.g. `300 Washington Ave N, Minneapolis, MN 55401` |
 | `source` | `index` (our data) or `census` (fallback) |
 | `dataset` | `openaddresses` or `nad`; only when `source` is `index` |
-| `housenumber`, `street`, `city`, `state`, `postcode` | address parts as the source spelled them; only when `source` is `index` |
+| `housenumber`, `street`, `city`, `state`, `postcode` | address parts; only when `source` is `index`. `housenumber`, `street` and `city` are in display form (below), `state` and `postcode` as stored |
+
+Display form (`worker/src/display.js`, USPS style): title case (`McDonald`, `O'Brien`, `US 80`), street types and
+directionals abbreviated (`Ave`, `St`, `N`; not for a street named by a letter: `E St`, `Ave H`), ordinals added to bare
+numbered streets (`5 AVE` becomes `5th Ave`), house numbers as people write them (`350 a` is `350A`, `21900 12` is
+`21900 1/2`, `n20 w29504` is `N20 W29504`, `91 1082` is `91-1082`), and cities cleaned (`CITY OF OSHKOSH` is `Oshkosh`,
+`Twp` is `Township`, county names, state codes, digits and `Unincorporated` are dropped). Parts that are missing are left
+out. A label pasted back into the search box finds the same address: the street keeps the same `normStreet` key as the
+stored one, so an abbreviation the normalizer does not know (`Cv`, `Trce`, `Wy`) is not used, and a street with a doubled
+word from the source (`E E Ashmore Ave Ave`) keeps it.
 
 Census fallback features carry only `label` and `source`.
 
@@ -83,7 +108,8 @@ Behavior to know about:
   rounded to the nearest 0.5 degree so nearby visitors share cache entries; other visitors get none. The bias only
   ranks results (nearest first, after the ZIP, city and state matches) and never filters them. A state, ZIP or city
   named inside `q` does filter. There is no `state` parameter.
-- Prefix matching: `300 washington av` returns suggestions while the user is still typing.
+- Prefix matching: `300 washington av` returns suggestions while the user is still typing. A half-typed city or ZIP
+  (`300 washington ave n minn`, `... 554`) works too.
 - The optional Census fallback (`CENSUS_FALLBACK=true`) is tried only when the index has no match for a query that has a
   house number and is not a partial street.
 - Response headers: `Server-Timing: geocode;dur=<ms>`, `X-Range-Reads: <n>`, the number of R2 range reads this
@@ -123,7 +149,8 @@ Run everything from the repo root. Python is run as `uv run --no-project --with 
    uv run --with=awscli aws s3 cp data/addresses.agb s3://<bucket>/addresses-v1.agb --endpoint-url https://<account id>.r2.cloudflarestorage.com
    ```
    The bucket is `addressgeocoder-index`, and the key must match `BLOB_KEY` in `worker/wrangler.jsonc`. The same bucket
-   must also hold `model.bin`, the parser model from openaddresses/extracter.
+   must also hold `model.bin`, the parser model from openaddresses/extracter. Locally `model/model.bin` is `tok-v12` (the
+   autocomplete model) and `model/model-general.bin` is the model it replaced; both load with the same wasm.
 7. Deploy the Worker:
    ```sh
    cd worker && wrangler deploy
@@ -146,7 +173,7 @@ optional) and reports the hit rate (top result within 0.0005 degrees), empty res
 ## Repo layout
 
 - `worker/src/`: `index.js` (HTTP routes, caching, CORS), `geocoder.js` (parse, lookup, rank, fallback), `blob.js` (blob
-  reader), `normalize.js` (the shared normalizer), `parser.js` with `addressparser.wasm` and `addressparser.mjs` (the
+  reader), `normalize.js` (the shared normalizer), `display.js` (label and field formatting), `parser.js` with `addressparser.wasm` and `addressparser.mjs` (the
   address parser), `states.js`, `playground.js` (the page at `/`).
 - `national/`: `build_national.py`, `build_blob.py`, `normalize_cli.mjs`.
 - `nad/` and `extract_us.sql`: source extraction.
@@ -168,4 +195,14 @@ are the original Minnesota-only prototype (about 1,000 gzipped JSON shards). The
 - About 91,000 groups of the same address 0.5-2 km apart are kept as separate points.
 - Some rows have no city.
 - The Census fallback can return a different directional than the one asked for.
-- The parser sometimes folds part of a city into the street.
+- The parser sometimes folds part of a city into the street. The Worker retries a miss with the last one or two street
+  words moved to the city, which recovers most of these, at the cost of up to a few extra range reads on a miss.
+- The parser model in use is `tok-v12` (autocomplete-oriented). It reads a short fragment after the street as part of the
+  street ("308 Briarlake Co"), tags a short number after the street as a ZIP ("10200 Belle Rive Blvd 4904"), and often
+  splits the Wisconsin grid number. These are handled in `geocoder.js` where cheap (see lookup step 3 and `joinGridNumber`),
+  but a misread query can still return nothing or suggestions for a different street type.
+- Labels do not abbreviate a street type the normalizer does not know (`Cove`, `Trace`, `Extension`, `Wy`, `Lp`), and keep
+  a doubled word from the source, because a pasted label has to normalize to the stored key. Fixing these needs a change to
+  `normStreet` and a rebuild of the blob.
+- A source city that holds a state and ZIP without a comma ("BEACH ND 58621") is shown as is when the row has no ZIP.
+- The address text "Unit 2730" and similar sometimes sits in the stored street.

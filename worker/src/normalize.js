@@ -31,8 +31,24 @@ export function normStreet(s) {
   return out.join(' ');
 }
 
+// Sources spell the same municipality "CITY OF ALAMOSA", "Alamosa", "JACKSON TWP", "Jackson Township", "Tilden (T)".
+const CITY_JURISDICTION = new Set(['city', 'town', 'village', 'borough', 'township']);
+const CITY_TAG = /\s*\((?:t|v|c|town|village|city)\)\s*$/i;
+
+/** City key for comparing a typed city with a stored one. "City of Alamosa" and "Alamosa" give "alamosa", "Jackson Twp" gives
+ *  "jackson". A trailing "City" is part of the name ("Kansas City") and stays. Applied to both sides at request time. */
 export function normCity(s) {
-  return words(s).map((t) => CITY[t] ?? t).join(' ');
+  let w = words((s || '').replace(CITY_TAG, ''));
+  if (w.length >= 4 && w[0] === 'charter' && w[1] === 'township' && w[2] === 'of') w = w.slice(3);
+  else if (w.length >= 3 && w[1] === 'of' && CITY_JURISDICTION.has(w[0])) w = w.slice(2);
+  if (w.length >= 2 && (w[w.length - 1] === 'twp' || w[w.length - 1] === 'township')) w = w.slice(0, -1);
+  return w.map((t) => CITY[t] ?? t).join(' ');
+}
+
+/** The city's words as spelled, lowercase ASCII, with nothing stripped or abbreviated: for matching a half-typed city
+ *  against the start of a stored one ("cit" starts "city of racine", "for" starts "fort myers" though normCity says "ft myers"). */
+export function normCityPlain(s) {
+  return words(s).join(' ');
 }
 
 /** The lookup key of an address: house number (digits only), a space, the normalized street. "350", "5th Ave" -> "350 5 ave". */
