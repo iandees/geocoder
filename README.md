@@ -294,7 +294,7 @@ second run does not fetch again; the first run makes about 160 Wikidata requests
 
 ```sh
 uv run --no-project python -I places/build_places.py          # -> data/places.agb (2.62 MB)
-uv run --with=awscli aws s3 cp data/places.agb s3://<bucket>/places-v1.agb --endpoint-url https://<account id>.r2.cloudflarestorage.com
+uv run --with=awscli aws s3 cp data/places.agb s3://<bucket>/places-v2.agb --endpoint-url https://<account id>.r2.cloudflarestorage.com
 ```
 
 The key must match `PLACES_KEY` in `worker/wrangler.jsonc`; leave it unset to turn place lookup off. The blob is opened on the
@@ -393,7 +393,7 @@ Run everything from the repo root. Python is run as `uv run --no-project --with 
    The key must match `RANGES_KEY` in `worker/wrangler.jsonc`. The current file lacks 8 counties that Census refused to
    serve: GA 13143, ID 16053, IN 18061, 18079 and 18143, KS 20203, MI 26001 and PR 72151. See `tiger/README.md`.
 8. Build and upload the places blob (optional; see "Place names"): `places/build_places.py`, then copy `data/places.agb` to R2 as
-   `places-v1.agb` as in step 6.
+   `places-v2.agb` as in step 6 (a blob whose row format changed gets a new key, so the running Worker keeps working).
 9. Deploy the Worker:
    ```sh
    cd worker && wrangler deploy
