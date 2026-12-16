@@ -1,7 +1,7 @@
 // Address geocoder Worker: HTTP layer. The geocoding itself is in geocoder.js; the data is one blob in R2 (blob.js).
 //   GET /v1/geocode?q=<text>[&lat=<deg>&lon=<deg>]  ->  GeoJSON FeatureCollection of Point features (application/geo+json)
-//   properties: label, source ('index' | 'tiger' | 'census-places' | 'census'), accuracy ('point' | 'interpolated' | 'place'; not for census), and for
-//   index matches dataset ('openaddresses' | 'nad'); housenumber, street, city, state, postcode (index and tiger)
+//   properties: label, source ('index' | 'census-ranges' | 'census-places' | 'census'), accuracy ('point' | 'interpolated' | 'place'; not for census), and for
+//   index matches dataset ('openaddresses' | 'nad'); housenumber, street, city, state, postcode (index and census-ranges)
 //   A query without a house number is a place name ("Springfield, IL", "minneap"): source 'census-places', accuracy 'place', and
 //   properties name, state, kind, geoid (Census Reporter form, e.g. 16000US1767000), county, population and wikidata (QID) when
 //   known; no street or postcode. The Feature has a GeoJSON bbox [west, south, east, north] when known (west > east: antimeridian).
@@ -113,7 +113,7 @@ v1.get(
   '/geocode',
   // an explicit lat/lon is already in the URL; the automatic (Cloudflare) bias is not, so it goes in the cache key
   cache({
-    cacheName: 'addressgeocoder-geojson-v14',
+    cacheName: 'addressgeocoder-geojson-v15',
     cacheControl: 'public, max-age=86400',
     keyGenerator: (c) => {
       const b = getBias(c);

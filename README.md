@@ -310,12 +310,12 @@ shorter than 3 characters. Feature properties:
 | property | meaning |
 | --- | --- |
 | `label` | display string, e.g. `300 Washington Ave N, Minneapolis, MN 55401`, or `Springfield, IL` for a place |
-| `source` | `index` (our data), `tiger` (interpolated from a TIGER address range), `census-places` (a Census place or county subdivision name: city, town, township, CDP; `kind` tells them apart) or `census` (fallback) |
-| `accuracy` | `point` (a real address point, `source` is `index`), `interpolated` (`source` is `tiger`: a point on the street at the estimated position, typically within 50-200 m) or `place` (`source` is `census-places`: the internal point of a city, town, township or CDP, not an address). Not present for `census`. Branch on this field |
+| `source` | `index` (our data), `census-ranges` (interpolated from a Census TIGER address range), `census-places` (a Census place or county subdivision name: city, town, township, CDP; `kind` tells them apart) or `census` (fallback) |
+| `accuracy` | `point` (a real address point, `source` is `index`), `interpolated` (`source` is `census-ranges`: a point on the street at the estimated position, typically within 50-200 m) or `place` (`source` is `census-places`: the internal point of a city, town, township or CDP, not an address). Not present for `census`. Branch on this field |
 | `bbox` (on the Feature, not in `properties`) | `[west, south, east, north]`, only for a `census-places` result whose Census boundary is known (west > east if it crosses the antimeridian) |
 | `name`, `kind`, `geoid`, `county`, `population`, `wikidata` | only when `source` is `census-places`. `county` is the county name (it is also in the label of the less important of two same-named places in a state), `wikidata` the Wikidata QID. `name` is the name without Census suffixes, `kind` is `city`, `town`, `village`, `borough`, `township`, `municipality`, `plantation`, `cdp`, `comunidad` or `zona urbana`, `geoid` is the Census Reporter form (`16000US1772000` for a place, `06000US...` for a county subdivision), `population` the ACS 5-year estimate (absent if unknown). `state` is also set |
 | `dataset` | `openaddresses` or `nad`; only when `source` is `index` |
-| `housenumber`, `street`, `city`, `state`, `postcode` | address parts; only when `source` is `index` or `tiger`. `housenumber`, `street` and `city` are in display form (below), `state` and `postcode` as stored. For `tiger`, `housenumber` is the number as typed and `street`/`city`/`postcode` come from the TIGER range (`city` and `postcode` can be empty) |
+| `housenumber`, `street`, `city`, `state`, `postcode` | address parts; only when `source` is `index` or `census-ranges`. `housenumber`, `street` and `city` are in display form (below), `state` and `postcode` as stored. For `tiger`, `housenumber` is the number as typed and `street`/`city`/`postcode` come from the TIGER range (`city` and `postcode` can be empty) |
 
 Display form (`worker/src/display.js`, USPS style): title case (`McDonald`, `O'Brien`, `US 80`), street types and
 directionals abbreviated (`Ave`, `St`, `N`; not for a street named by a letter: `E St`, `Ave H`), ordinals added to bare
@@ -340,7 +340,7 @@ Behavior to know about:
   named inside `q` does filter. There is no `state` parameter.
 - Prefix matching: `300 washington av` returns suggestions while the user is still typing. A half-typed city or ZIP
   (`300 washington ave n minn`, `... 554`) works too.
-- TIGER interpolation (`source: tiger`) is tried only when the address index has no match for a query that has a house
+- TIGER interpolation (`source: census-ranges`) is tried only when the address index has no match for a query that has a house
   number and is not a partial street, and needs a state, ZIP, city or bias point (see above).
 - The optional Census fallback (`CENSUS_FALLBACK=true`) is tried only when neither the index nor TIGER has a match for a
   query that has a house number and is not a partial street.

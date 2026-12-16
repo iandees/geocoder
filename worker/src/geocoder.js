@@ -123,7 +123,7 @@ function tigerFeature(r, housenumber) {
     type: 'Feature',
     geometry: point(Math.round(r.lon * 1e6) / 1e6, Math.round(r.lat * 1e6) / 1e6),
     properties: {
-      label: d.label, source: 'tiger', accuracy: 'interpolated', housenumber: d.housenumber, street: d.street,
+      label: d.label, source: 'census-ranges', accuracy: 'interpolated', housenumber: d.housenumber, street: d.street,
       city: d.city, state: r.state, postcode: r.zip,
     },
   };
