@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+data/
+index/
+shards/
+model/
+node_modules/
+.wrangler/

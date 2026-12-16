@@ -1,0 +1,12 @@
+{
+  "name": "addressgeocoder",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "r2_buckets": [
+    { "binding": "INDEX", "bucket_name": "addressgeocoder-index" }
+  ],
+  "vars": {
+    "ALLOWED_ORIGIN": "https://censusreporter.org",
+    "CENSUS_FALLBACK": "true"
+  }
+}
