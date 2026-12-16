@@ -102,7 +102,7 @@ if (batchPath) {
     const p = f.properties;
     const place = p.source === 'census-places' ? `${p.kind} ${p.geoid} pop ${p.population ?? '?'} ${p.wikidata ?? '-'} ${p.county ?? ''}` : '';
     const bbox = f.bbox ? `bbox ${f.bbox.join(',')}` : '';
-    console.log(' ', p.label, f.geometry.coordinates.join(','), `${p.source}/${p.accuracy ?? '-'}`, p.dataset ?? '', place, bbox, cliBias ? `${km(cliBias, { lat, lon }).toFixed(1)} km` : '');
+    console.log(' ', p.label, f.geometry.coordinates.join(','), `${p.source}/${p.accuracy ?? '-'}`, place, bbox, cliBias ? `${km(cliBias, { lat, lon }).toFixed(1)} km` : '');
   }
 }
 await addr?.close();

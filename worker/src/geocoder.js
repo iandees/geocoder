@@ -110,13 +110,14 @@ function feature(r) {
     type: 'Feature',
     geometry: point(r.lon, r.lat),
     properties: {
-      label: d.label, source: 'index', accuracy: 'point', dataset: r.dataset, housenumber: d.housenumber, street: d.street,
+      // source names where the row came from: OpenAddresses, or the National Address Database for the rows only it has
+      label: d.label, source: r.dataset === 'nad' ? 'nad' : 'oa', accuracy: 'point', housenumber: d.housenumber, street: d.street,
       city: d.city, state: r.state, postcode: r.zip,
     },
   };
 }
 
-// An interpolated result: same shape as an index result, but from a TIGER range, with no dataset.
+// An interpolated result: same shape as an address-point result, but from a TIGER range.
 function tigerFeature(r, housenumber) {
   const d = formatParts({ housenumber, street: r.street, city: r.city, state: r.state, zip: r.zip });
   return {
@@ -137,7 +138,7 @@ export async function censusFallback(q) {
   const j = await r.json();
   return (j.result?.addressMatches || []).slice(0, 5).map((m) => ({
     type: 'Feature', geometry: point(m.coordinates.x, m.coordinates.y),
-    properties: { label: m.matchedAddress, source: 'census' } }));
+    properties: { label: m.matchedAddress, source: 'census-geocoder' } }));
 }
 
 // strict: keep only rows in the named state / ZIP / city. Then order by how much of the query a row matches, then by

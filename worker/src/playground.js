@@ -213,12 +213,12 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     return pop >= 1000000 ? 9 : pop >= 250000 ? 10 : pop >= 50000 ? 11 : pop >= 5000 ? 12 : 13;
   }
   function describe(p) {
-    if (p.source === 'census') return { tag: 'Census', text: 'Census fallback' };
+    if (p.source === 'census-geocoder') return { tag: 'Census geocoder', text: 'Census geocoder fallback' };
     if (p.source === 'census-places') {
       return { tag: 'Census place', text: (p.kind || 'place') + (p.population ? ' \\u00b7 population ' + p.population.toLocaleString() : '') + (p.geoid ? ' \\u00b7 ' + p.geoid : '') };
     }
     if (p.source === 'census-ranges') return { tag: 'Interpolated', text: 'Estimated position on the street (TIGER address range)' };
-    return { tag: 'Index', text: p.dataset === 'nad' ? 'National Address Database' : p.dataset === 'openaddresses' ? 'OpenAddresses' : (p.dataset || '') };
+    return p.source === 'nad' ? { tag: 'NAD', text: 'National Address Database' } : { tag: 'OA', text: 'OpenAddresses' };
   }
 
   function setActive(i, fly) {
