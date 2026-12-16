@@ -32,7 +32,7 @@ v1.get(
   '/geocode',
   // results depend on the requester's state, so it's part of the cache key
   cache({
-    cacheName: 'addressgeocoder-geojson-v5',
+    cacheName: 'addressgeocoder-geojson-v7',
     cacheControl: 'public, max-age=86400',
     keyGenerator: (c) => `${c.req.url}|${hintState(c) ?? ''}`,
   }),

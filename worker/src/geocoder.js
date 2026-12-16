@@ -124,6 +124,8 @@ export function stateTiers(idx, p, hintState) {
   if (p.state) add([p.state]);
   const zip3 = (p.zip || '').replace(/\D/g, '').slice(0, 3);
   if (zip3.length === 3) add(idx.zip3[zip3] || []);
+  // a complete address that names its state or ZIP is only searched there; a miss goes to the fallback, not a 52-state scan
+  if (tiers.length && !p.partial) return tiers;
   if (hintState) { add([hintState]); add(neighborsOf(hintState)); }
   add(idx.all);
   return tiers;
@@ -147,8 +149,21 @@ function row(shard, street, r) {
   };
 }
 
-async function exactInState(env, idx, st, p, budget) {
-  const sn = normStreet(p.street);
+// Sources spell numbered streets both ways ("5th Ave" in most, "5 Ave" in e.g. New York City), so a street is searched
+// under every spelling: ordinal suffix stripped ("5th ave" -> "5 ave") and added ("5 ave" -> "5th ave").
+function ordinal(n) {
+  const v = n % 100;
+  if (v >= 11 && v <= 13) return 'th';
+  return ['th', 'st', 'nd', 'rd'][n % 10 > 3 ? 0 : n % 10];
+}
+export function streetVariants(sn) {
+  const out = new Set([sn]);
+  out.add(sn.replace(/\b(\d+)(?:st|nd|rd|th)\b/g, '$1'));
+  out.add(sn.replace(/\b(\d{1,3})\b(?!\w)/g, (m, d) => d + ordinal(Number(d))));
+  return [...out];
+}
+
+async function exactInState(env, idx, st, sn, p, budget) {
   const rows = [];
   for (const k of candidateKeys(idx.states[st], alnum(sn), false)) {
     const shard = await getShard(env, st, k, budget);
@@ -158,8 +173,7 @@ async function exactInState(env, idx, st, p, budget) {
   return rows;
 }
 
-async function suggestInState(env, idx, st, p, budget) {
-  const sn = normStreet(p.street);
+async function suggestInState(env, idx, st, sn, p, budget) {
   const rows = [];
   outer: for (const k of candidateKeys(idx.states[st], alnum(sn), true)) {
     const shard = await getShard(env, st, k, budget);
@@ -180,25 +194,26 @@ async function suggestInState(env, idx, st, p, budget) {
 async function searchTier(env, idx, tier, p, mode, budget) {
   const sn = normStreet(p.street);
   if (mode === 'suggest' && sn.length < 2) return [];
-  const a = alnum(sn);
   const city = normCity(p.city || ''), zip = (p.zip || '').slice(0, 5);
-  // skip states that have no shard key which could hold this street (no read needed)
-  const states = tier.filter((st) => candidateKeys(idx.states[st], a, mode === 'suggest').length > 0);
+  // a named city or ZIP means only addresses in that city or ZIP count, except while the street is still being typed
+  const strict = (zip || city) && (mode === 'exact' || !p.partial);
+  // (state, street spelling) pairs; skip those with no shard key that could hold the street (no read needed)
+  const jobs = [];
+  for (const st of tier) {
+    for (const v of streetVariants(sn)) {
+      if (candidateKeys(idx.states[st], alnum(v), mode === 'suggest').length > 0) jobs.push([st, v]);
+    }
+  }
   let rows = [];
-  for (let i = 0; i < states.length; i += TIER_BATCH) {
-    const batch = states.slice(i, i + TIER_BATCH);
-    const results = await Promise.all(batch.map((st) =>
-      mode === 'exact' ? exactInState(env, idx, st, p, budget) : suggestInState(env, idx, st, p, budget)));
-    for (const r of results) rows.push(...r);
+  for (let i = 0; i < jobs.length; i += TIER_BATCH) {
+    const results = await Promise.all(jobs.slice(i, i + TIER_BATCH).map(([st, v]) =>
+      mode === 'exact' ? exactInState(env, idx, st, v, p, budget) : suggestInState(env, idx, st, v, p, budget)));
+    let found = results.flat();
+    if (strict) found = found.filter((r) => (zip && r.zip.slice(0, 5) === zip) || (city && r.cityNorm === city));
+    rows.push(...found);
     if (rows.length) break; // found something in this batch; don't read the rest of the tier
   }
-  if (!rows.length) return [];
-  rows = rank(rows, p);
-  if (mode === 'exact' && (zip || city)) {
-    // a named city or ZIP means only addresses in that city or ZIP count; none matching means it's a different address
-    rows = rows.filter((r) => (zip && r.zip.slice(0, 5) === zip) || (city && r.cityNorm === city));
-  }
-  return rows.slice(0, mode === 'exact' ? EXACT_LIMIT : SUGGEST_LIMIT);
+  return rank(rows, p).slice(0, mode === 'exact' ? EXACT_LIMIT : SUGGEST_LIMIT);
 }
 
 // For each mode in turn ('exact', then 'suggest'), walk the tiers nearest first; the first tier with a hit decides. An exact
