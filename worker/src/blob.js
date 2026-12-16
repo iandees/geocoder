@@ -15,7 +15,7 @@ function parseLine(line) {
   };
 }
 
-export async function openBlob(readRange) {
+export async function openBlob(readRange, parse = parseLine) {
   const t = new DataView(await readRange({ suffix: TRAILER_BYTES }));
   const magic = String.fromCharCode(t.getUint8(12), t.getUint8(13), t.getUint8(14), t.getUint8(15));
   if (magic !== 'AGB1') throw new Error('not an address blob');
@@ -47,7 +47,7 @@ export async function openBlob(readRange) {
   /** Every row whose key is exactly `key`. One block. */
   blob.exact = async (key) => {
     const want = key + '\t';
-    return (await lines(blockFor(key))).filter((l) => l.startsWith(want)).map(parseLine);
+    return (await lines(blockFor(key))).filter((l) => l.startsWith(want)).map(parse);
   };
 
   /** Rows whose key starts with `prefix`, in key order, reading at most maxBlocks blocks and returning at most maxRows. */
@@ -56,7 +56,7 @@ export async function openBlob(readRange) {
     let i = blockFor(prefix);
     for (let n = 0; n < maxBlocks && i < keys.length; n++, i++) {
       for (const l of await lines(i)) {
-        if (l.startsWith(prefix)) { out.push(parseLine(l)); if (out.length >= maxRows) return out; }
+        if (l.startsWith(prefix)) { out.push(parse(l)); if (out.length >= maxRows) return out; }
       }
       // later blocks can only match if the next one starts inside the prefix's range
       if (i + 1 >= keys.length || !keys[i + 1].startsWith(prefix)) break;

@@ -24,14 +24,14 @@ Lookup: read the trailer and index once; binary-search keys for the last block w
 that block with one range request; scan its lines.
 """
 import argparse
-import gzip
-import json
-import multiprocessing
 import os
-import struct
+import sys
 import time
 
 import duckdb
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I does not add the script's directory
+from agb import write_blob  # noqa: E402  (the block writer and the container format, shared with tiger/build_ranges_blob.py)
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--index', default='data/national_index_v2')
@@ -70,32 +70,6 @@ def sorted_lines(path):
     ) to '{path}' (format csv, header false, quote '', escape '', delimiter '\x1f')""")
 
 
-def blocks(path, target):
-    """Yield (first_key, raw_bytes) for consecutive blocks of about target bytes, each ending at a key boundary."""
-    with open(path, 'rb') as f:
-        while True:
-            buf = f.read(target)
-            if not buf:
-                return
-            buf += f.readline()
-            last = buf[buf.rfind(b'\n', 0, len(buf) - 1) + 1:].split(b'\t', 1)[0]
-            while True:
-                pos = f.tell()
-                line = f.readline()
-                if not line:
-                    break
-                if line.split(b'\t', 1)[0] != last:
-                    f.seek(pos)
-                    break
-                buf += line
-            yield buf.split(b'\t', 1)[0], buf
-
-
-def compress(item):
-    first, raw = item
-    return first, gzip.compress(raw, 6, mtime=0), len(raw), raw.count(b'\n')
-
-
 if __name__ == '__main__':
     os.makedirs(args.work, exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
@@ -105,22 +79,7 @@ if __name__ == '__main__':
     print(f'sorted lines: {os.path.getsize(lines_path) / 1e9:.2f} GB in {time.time() - t0:.0f}s', flush=True)
 
     t1 = time.time()
-    keys, offsets, rows, raw_total, max_gz, max_rows, prev = [], [0], 0, 0, 0, 0, None
-    with open(args.out, 'wb') as out, multiprocessing.Pool(args.procs) as pool:
-        for first, gz, raw_len, n in pool.imap(compress, blocks(lines_path, args.block_bytes), chunksize=4):
-            assert prev is None or first > prev, (prev, first)   # keys must be strictly increasing across blocks
-            prev = first
-            keys.append(first.decode('ascii'))                    # the normalizer only emits ASCII
-            out.write(gz)
-            offsets.append(offsets[-1] + len(gz))
-            rows += n
-            raw_total += raw_len
-            max_gz = max(max_gz, len(gz))
-            max_rows = max(max_rows, n)
-        index = gzip.compress(json.dumps({'version': 1, 'rows': rows, 'keys': keys, 'offsets': offsets},
-                                         separators=(',', ':')).encode(), 9, mtime=0)
-        out.write(index)
-        out.write(struct.pack('<QI4s', offsets[-1], len(index), b'AGB1'))
+    s = write_blob(lines_path, args.out, args.block_bytes, args.procs)
     os.remove(lines_path)
-    print(f'blob: {os.path.getsize(args.out) / 1e9:.2f} GB, {rows} rows, {len(keys)} blocks, index {len(index) / 1e3:.0f} KB gz, '
-          f'largest block {max_gz / 1e3:.0f} KB gz / {max_rows} rows, raw {raw_total / 1e9:.2f} GB, {time.time() - t1:.0f}s', flush=True)
+    print(f'blob: {os.path.getsize(args.out) / 1e9:.2f} GB, {s["rows"]} rows, {s["blocks"]} blocks, index {s["index_bytes"] / 1e3:.0f} KB gz, '
+          f'largest block {s["max_gz"] / 1e3:.0f} KB gz / {s["max_rows"]} rows, raw {s["raw_total"] / 1e9:.2f} GB, {time.time() - t1:.0f}s', flush=True)

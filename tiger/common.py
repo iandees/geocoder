@@ -32,6 +32,8 @@ def parse_states(arg):
     """'MN,OK' or 'ALL' -> list of 2-letter codes."""
     if arg.upper() == 'ALL':
         return sorted(STATE_FIPS)
+    if arg.upper() == 'US':   # 50 states + DC + PR (no other territories)
+        return sorted(s for s in STATE_FIPS if s not in ('AS', 'GU', 'MP', 'VI'))
     out = [s.strip().upper() for s in arg.split(',') if s.strip()]
     for s in out:
         if s not in STATE_FIPS:
