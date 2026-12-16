@@ -1,10 +1,4 @@
 // The playground page served at GET /: one self-contained HTML string (inline CSS and JS, no build step).
-import { STATE_NAMES } from './states.js';
-
-const stateOptions = Object.entries(STATE_NAMES)
-  .sort((a, b) => a[1].localeCompare(b[1]))
-  .map(([code, name]) => `<option value="${code}">${name} (${code})</option>`)
-  .join('');
 
 export const PLAYGROUND_HTML = `<!doctype html>
 <html lang="en">
@@ -18,11 +12,13 @@ export const PLAYGROUND_HTML = `<!doctype html>
   color-scheme: light dark;
   --bg: #ffffff; --panel: #f6f7f9; --text: #1b1f24; --muted: #5d6673; --border: #d3d8df;
   --accent: #0b5fd6; --accent-text: #ffffff; --hover: #e9eef7; --error: #b3261e;
+  --bias: #f29900; --bias-edge: #1b1f24;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #14171b; --panel: #1c2026; --text: #e6e9ee; --muted: #9aa4b2; --border: #323944;
     --accent: #6ea8ff; --accent-text: #0b1220; --hover: #262d38; --error: #ff8a80;
+    --bias: #ffb74d; --bias-edge: #ffffff;
   }
 }
 * { box-sizing: border-box; }
@@ -46,13 +42,22 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .map-wrap { border-top: 0; }
 }
 form { display: flex; gap: 8px; flex-wrap: wrap; }
-input[type=search], select, button {
+input[type=search], button {
   font: inherit; color: var(--text); background: var(--bg);
   border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
 }
 input[type=search] { flex: 1 1 220px; min-width: 0; }
-select { flex: 0 1 170px; }
 button { cursor: pointer; }
+.biasbar { display: flex; gap: 8px; align-items: center; font-size: 0.875rem; color: var(--muted); }
+.biasbar .swatch { flex: none; width: 12px; height: 12px; background: var(--bias); border: 2px solid var(--bias-edge); transform: rotate(45deg); }
+.biasbar output { flex: 1; min-width: 0; color: var(--text); }
+.biasbar button { padding: 2px 10px; font-size: 0.85rem; }
+.biasbar button[hidden] { display: none; }
+.biasmarker {
+  width: 20px; height: 20px; background: var(--bias); border: 3px solid var(--bias-edge); transform: rotate(45deg);
+  box-shadow: 0 1px 4px rgba(0,0,0,0.5); cursor: grab; padding: 0; border-radius: 3px;
+}
+.biasmarker:active { cursor: grabbing; }
 button:hover { background: var(--hover); }
 .examples { font-size: 0.875rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
 .examples button { padding: 2px 8px; font-size: 0.85rem; border-radius: 999px; background: var(--panel); }
@@ -93,9 +98,12 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
       <label class="sr" for="q">Address</label>
       <input id="q" type="search" placeholder="Start typing an address, e.g. 450 lak" autofocus
         role="combobox" aria-expanded="false" aria-controls="results" aria-autocomplete="list" spellcheck="false">
-      <label class="sr" for="state">State hint</label>
-      <select id="state" title="State hint (ranking only)"><option value="">State: automatic</option>${stateOptions}</select>
     </form>
+    <div class="biasbar" title="Results nearer to the bias point are listed first. It only ranks; it never hides results.">
+      <span class="swatch" aria-hidden="true"></span>
+      <output id="bias" aria-live="polite">Bias: automatic (your approximate location)</output>
+      <button type="button" id="biasclear" hidden>Clear</button>
+    </div>
     <div class="examples" id="examples"><span>Try:</span></div>
     <div class="stats" id="stats" aria-live="polite"></div>
     <div class="status" id="status" role="status">Type a house number and street to search.</div>
@@ -115,7 +123,7 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
 (function () {
   var EXAMPLES = ['300 Washington Ave N Minneapolis MN', '350 5th Ave New York NY 10118', '1600 Pennsylvania Ave NW Washington', '450 lak'];
   var $ = function (id) { return document.getElementById(id); };
-  var qEl = $('q'), stateEl = $('state'), statusEl = $('status'), listEl = $('results'), statsEl = $('stats');
+  var qEl = $('q'), biasEl = $('bias'), biasClearEl = $('biasclear'), statusEl = $('status'), listEl = $('results'), statsEl = $('stats');
   var urlEl = $('url'), rawEl = $('raw');
 
   var map = null, markers = [], features = [], active = -1;
@@ -131,6 +139,16 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
       center: [-98.5, 39.5], zoom: 3
     });
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
+    // A click on empty map sets the bias point. MapLibre does not fire click after a drag-pan, and the extra checks
+    // below also ignore clicks that end a gesture or land on a result / bias marker.
+    var lastMoveEnd = 0;
+    map.on('moveend', function () { lastMoveEnd = Date.now(); });
+    map.on('click', function (e) {
+      var t = e.originalEvent && e.originalEvent.target;
+      if (t && t.closest && t.closest('.marker, .biasmarker')) return;
+      if (map.isMoving() || Date.now() - lastMoveEnd < 150) return;
+      setBias(e.lngLat.lat, e.lngLat.lng, true);
+    });
   } else {
     $('map').textContent = 'The map library failed to load.';
   }
@@ -141,6 +159,37 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     b.addEventListener('click', function () { qEl.value = ex; qEl.focus(); search(); });
     $('examples').appendChild(b);
   });
+
+  // The bias point: null means automatic (the server uses the visitor's approximate location). Sent only when set.
+  var bias = null, biasMarker = null;
+  function fmt(n) { return n.toFixed(4); }
+  function updateBiasUi() {
+    biasEl.textContent = bias ? 'Bias: ' + fmt(bias.lat) + ', ' + fmt(bias.lon) : 'Bias: automatic (your approximate location)';
+    biasClearEl.hidden = !bias;
+  }
+  function setBias(lat, lon, rerun) {
+    bias = { lat: Math.max(-90, Math.min(90, lat)), lon: ((lon + 540) % 360) - 180 };
+    if (map) {
+      if (!biasMarker) {
+        var el = document.createElement('div');
+        el.className = 'biasmarker'; el.title = 'Bias point (drag to move)';
+        el.addEventListener('click', function (e) { e.stopPropagation(); });
+        biasMarker = new maplibregl.Marker({ element: el, draggable: true }).setLngLat([bias.lon, bias.lat]).addTo(map);
+        biasMarker.on('dragend', function () { var p = biasMarker.getLngLat(); setBias(p.lat, p.lng, true); });
+      } else {
+        biasMarker.setLngLat([bias.lon, bias.lat]);
+      }
+    }
+    updateBiasUi();
+    if (rerun) search();
+  }
+  function clearBias() {
+    bias = null;
+    if (biasMarker) { biasMarker.remove(); biasMarker = null; }
+    updateBiasUi();
+    search();
+  }
+  biasClearEl.addEventListener('click', clearBias);
 
   function setStatus(text, isError) { statusEl.textContent = text; statusEl.className = 'status' + (isError ? ' error' : ''); statusEl.hidden = !text; }
 
@@ -204,7 +253,7 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
       return;
     }
     var params = new URLSearchParams({ q: q });
-    if (stateEl.value) params.set('state', stateEl.value);
+    if (bias) { params.set('lat', String(bias.lat)); params.set('lon', String(bias.lon)); }
     var path = '/v1/geocode?' + params.toString();
     var mine = ++seq;
     controller = new AbortController();
@@ -221,8 +270,9 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
       rawEl.textContent = body ? JSON.stringify(body, null, 2) : r.text;
       var st = /dur=([\\d.]+)/.exec(r.res.headers.get('Server-Timing') || '');
       var reads = r.res.headers.get('X-Range-Reads');
+      var xbias = r.res.headers.get('X-Bias');
       var n = body && body.features ? body.features.length : 0;
-      statsEl.textContent = 'HTTP ' + r.res.status + ' \\u00b7 server ' + (st ? st[1] + ' ms' : 'n/a') + ' \\u00b7 range reads ' + (reads == null ? 'n/a' : reads) + ' \\u00b7 round trip ' + ms + ' ms \\u00b7 ' + n + ' feature' + (n === 1 ? '' : 's');
+      statsEl.textContent = 'HTTP ' + r.res.status + ' \\u00b7 server ' + (st ? st[1] + ' ms' : 'n/a') + ' \\u00b7 range reads ' + (reads == null ? 'n/a' : reads) + ' \\u00b7 bias ' + (xbias || 'none') + ' \\u00b7 round trip ' + ms + ' ms \\u00b7 ' + n + ' feature' + (n === 1 ? '' : 's');
       if (!r.res.ok || !body) {
         clearResults();
         setStatus('Error ' + r.res.status + ': ' + ((body && body.error) || r.text.slice(0, 200) || 'request failed'), true);
@@ -239,7 +289,6 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
   }
 
   qEl.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(search, 200); });
-  stateEl.addEventListener('change', search);
   $('form').addEventListener('submit', function (e) { e.preventDefault(); search(); });
   qEl.addEventListener('keydown', function (e) {
     if (!features.length) return;

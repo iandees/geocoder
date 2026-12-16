@@ -4,7 +4,7 @@
 //   1. exact key, restricted to the state / ZIP / city the query names
 //   2. otherwise rows whose key starts with the typed key (the user is still typing, or the street is spelled longer)
 //   3. otherwise the optional fallback (Census geocoder)
-// The requester's state (hintState) only ranks rows; it never filters them.
+// The bias point (lat/lon) only ranks rows, after the query's own ZIP / city / state matches; it never filters them.
 import { normCity, addressKey } from './normalize.js';
 import { toStateCode } from './states.js';
 
@@ -61,8 +61,9 @@ export async function censusFallback(q) {
     properties: { label: m.matchedAddress, source: 'census' } }));
 }
 
-// strict: keep only rows in the named state / ZIP / city. Then order by how much of the query a row matches.
-function select(rows, p, hintState, strict) {
+// strict: keep only rows in the named state / ZIP / city. Then order by how much of the query a row matches, then by
+// distance from the bias point (nearest first, if there is one), then by the original order.
+function select(rows, p, bias, strict) {
   const zip = (p.zip || '').slice(0, 5), city = normCity(p.city || '');
   if (strict) {
     const rn = p.regionName ? normCity(p.regionName) : '';
@@ -71,23 +72,27 @@ function select(rows, p, hintState, strict) {
   }
   const rc = p.regionName ? normCity(p.regionName) : '';
   const score = (r) => (zip && r.zip.slice(0, 5) === zip ? 8 : 0) + ((city || rc) && [city, rc].includes(normCity(r.city)) ? 4 : 0)
-    + (p.state && r.state === p.state ? 2 : 0) + (hintState && r.state === hintState ? 1 : 0)
+    + (p.state && r.state === p.state ? 2 : 0)
     + (r.housenumber === r.key.slice(0, r.key.indexOf(' ')) ? 0.5 : 0); // a plain number beats "12 1005"-style prefixes/suffixes
-  return rows.map((r, i) => [-score(r), i, r]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map((x) => x[2]);
+  // squared equirectangular distance in degrees: good enough for ordering, one cosine per call
+  const k = bias ? Math.cos(bias.lat * Math.PI / 180) : 0;
+  const dist = (r) => (bias ? (r.lat - bias.lat) ** 2 + ((r.lon - bias.lon) * k) ** 2 : 0);
+  return rows.map((r, i) => [-score(r), dist(r), i, r])
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]).map((x) => x[3]);
 }
 
 /** blob: openBlob() result. parser: loadParser() result. fallback: optional async (q) -> features. */
 export function createGeocoder({ blob, parser, fallback }) {
-  /** Returns {features, reads}. hintState is the requester's state (two letters) or null. */
-  return async function geocode(q, hintState) {
+  /** Returns {features, reads}. bias is {lat, lon} (ranking only) or null. */
+  return async function geocode(q, bias = null) {
     const reads0 = blob.reads;
     const p = parseQuery(parser, q);
     const lookup = async (p) => {
       const key = addressKey(p.number, p.street);
       let rows = [];
-      if (!p.partial) rows = select(await blob.exact(key), p, hintState, true).slice(0, EXACT_LIMIT);
+      if (!p.partial) rows = select(await blob.exact(key), p, bias, true).slice(0, EXACT_LIMIT);
       if (!rows.length) {
-        rows = select(await blob.prefix(key, PREFIX_BLOCKS, PREFIX_ROWS), p, hintState, !p.partial).slice(0, SUGGEST_LIMIT);
+        rows = select(await blob.prefix(key, PREFIX_BLOCKS, PREFIX_ROWS), p, bias,!p.partial).slice(0, SUGGEST_LIMIT);
       }
       return rows;
     };

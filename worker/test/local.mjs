@@ -1,7 +1,8 @@
 // Local test of the geocoder against the real blob, with file-backed I/O and no Worker runtime.
-//   node worker/test/local.mjs "<query>" [STATE]
+//   node worker/test/local.mjs "<query>" [--lat <n> --lon <n>] [--blob path] [--model path]
 //   node worker/test/local.mjs --batch queries.jsonl [--blob path] [--out results.jsonl]
-//     queries.jsonl: one {"q", "state", "lon", "lat"} per line; a query is a hit when the top feature is within 0.0005 degrees.
+//     queries.jsonl: one {"q", "lon", "lat", "bias_lat", "bias_lon"} per line; lon/lat are the expected answer, the bias
+//     fields are optional. A query is a hit when the top feature is within 0.0005 degrees of lon/lat.
 // Run from the repo root.
 import fs from 'node:fs';
 import { openBlob } from '../src/blob.js';
@@ -14,6 +15,11 @@ const blobPath = opt('--blob', 'data/addresses.agb');
 const modelPath = opt('--model', 'model/model.bin');
 const batchPath = opt('--batch', null);
 const outPath = opt('--out', null);
+const biasLat = opt('--lat', null);
+const biasLon = opt('--lon', null);
+const cliBias = biasLat !== null && biasLon !== null && Number.isFinite(Number(biasLat)) && Number.isFinite(Number(biasLon))
+  ? { lat: Number(biasLat), lon: Number(biasLon) } : null;
+if ((biasLat !== null || biasLon !== null) && !cliBias) { console.error('--lat and --lon must both be given, as numbers'); process.exit(2); }
 
 const fh = await fs.promises.open(blobPath, 'r');
 const size = (await fh.stat()).size;
@@ -39,7 +45,7 @@ if (batchPath) {
   const out = [];
   for (const t of lines) {
     const s = performance.now();
-    const { features, reads: n } = await geocode(t.q, t.state || null);
+    const { features, reads: n } = await geocode(t.q, t.bias_lat != null && t.bias_lon != null ? { lat: t.bias_lat, lon: t.bias_lon } : null);
     ms += performance.now() - s;
     reads += n;
     const top = features[0];
@@ -52,11 +58,19 @@ if (batchPath) {
   const n = lines.length;
   console.log(`queries ${n}  hit ${hits} (${(100 * hits / n).toFixed(1)}%)  empty ${empty}  avg reads ${(reads / n).toFixed(2)}  avg ${(ms / n).toFixed(2)} ms`);
 } else {
-  const [q, state] = args;
-  if (!q) { console.error('usage: node worker/test/local.mjs "<query>" [STATE]'); process.exit(2); }
+  const [q] = args;
+  if (!q) { console.error('usage: node worker/test/local.mjs "<query>" [--lat <n> --lon <n>]'); process.exit(2); }
   const s = performance.now();
-  const { features, reads } = await geocode(q, state || null);
+  const { features, reads } = await geocode(q, cliBias);
   console.log(`${features.length} features, ${reads} reads, ${(performance.now() - s).toFixed(1)} ms`);
-  for (const f of features) console.log(' ', f.properties.label, f.geometry.coordinates.join(','), f.properties.dataset);
+  // with a bias, also print each result's distance from it (km, haversine) to show the ordering
+  const km = (a, b) => {
+    const r = Math.PI / 180, h = Math.sin((b.lat - a.lat) * r / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin((b.lon - a.lon) * r / 2) ** 2;
+    return 12742 * Math.asin(Math.sqrt(h));
+  };
+  for (const f of features) {
+    const [lon, lat] = f.geometry.coordinates;
+    console.log(' ', f.properties.label, f.geometry.coordinates.join(','), f.properties.dataset, cliBias ? `${km(cliBias, { lat, lon }).toFixed(1)} km` : '');
+  }
 }
 await fh.close();

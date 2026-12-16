@@ -1,9 +1,10 @@
 // Address geocoder Worker: HTTP layer. The geocoding itself is in geocoder.js; the data is one blob in R2 (blob.js).
-//   GET /v1/geocode?q=<text>[&state=XX]  ->  GeoJSON FeatureCollection of Point features (application/geo+json)
+//   GET /v1/geocode?q=<text>[&lat=<deg>&lon=<deg>]  ->  GeoJSON FeatureCollection of Point features (application/geo+json)
 //   properties: label, source ('index' | 'census'), and for index matches dataset ('openaddresses' | 'nad'),
 //   housenumber, street, city, state, postcode
-// The requester's state (Cloudflare's request region for US visitors, or ?state=) only ranks results; a query that
-// names a state, ZIP or city is filtered by it, and the requester's state never excludes anything.
+// A bias point (?lat=&lon=, or Cloudflare's approximate location for US visitors) only ranks results, nearest first, after
+// the ZIP / city / state the query names; a query that names those is filtered by them, and the bias never excludes anything.
+// The point actually used is reported in the X-Bias header.
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { cache } from 'hono/cache';
@@ -11,17 +12,34 @@ import wasmModule from './addressparser.wasm';
 import { openBlob } from './blob.js';
 import { loadParser } from './parser.js';
 import { createGeocoder, censusFallback } from './geocoder.js';
-import { toStateCode } from './states.js';
 import { PLAYGROUND_HTML } from './playground.js';
 
 const collection = (features, extra = {}) => ({ type: 'FeatureCollection', features, ...extra });
 const geojson = (c, body, status = 200) => c.body(JSON.stringify(body), status, { 'Content-Type': 'application/geo+json' });
 
-function hintState(c) {
-  const explicit = toStateCode(c.req.query('state'));
-  if (explicit) return explicit;
+// A finite decimal number in [-limit, limit], or null. Accepts numbers and numeric strings only.
+function coord(value, limit) {
+  if (value === undefined || value === null || String(value).trim() === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && Math.abs(n) <= limit ? n : null;
+}
+
+// The point that only ranks results. Returns {lat, lon, source: 'query' | 'auto'}, null (no bias) or {error}.
+//   explicit ?lat=&lon= : both required, validated; wins over everything
+//   otherwise, for US visitors, Cloudflare's approximate location rounded to 0.5 degree (so nearby visitors share cache entries)
+function getBias(c) {
+  const rawLat = c.req.query('lat'), rawLon = c.req.query('lon');
+  if (rawLat !== undefined || rawLon !== undefined) {
+    const lat = coord(rawLat, 90), lon = coord(rawLon, 180);
+    if (lat === null || lon === null) return { error: 'lat and lon must be given together, as decimal degrees (lat -90..90, lon -180..180)' };
+    return { lat, lon, source: 'query' };
+  }
   const cf = c.req.raw.cf;
-  return cf && cf.country === 'US' ? toStateCode(cf.regionCode) : null;
+  if (cf && cf.country === 'US') {
+    const lat = coord(cf.latitude, 90), lon = coord(cf.longitude, 180);
+    if (lat !== null && lon !== null) return { lat: Math.round(lat * 2) / 2, lon: Math.round(lon * 2) / 2, source: 'auto' };
+  }
+  return null;
 }
 
 // Built once per isolate; a failed build is retried on the next request.
@@ -56,20 +74,26 @@ app.get('/health', (c) => c.json({ ok: true }));
 const v1 = new Hono();
 v1.get(
   '/geocode',
-  // results depend on the requester's state, so it's part of the cache key
+  // an explicit lat/lon is already in the URL; the automatic (Cloudflare) bias is not, so it goes in the cache key
   cache({
-    cacheName: 'addressgeocoder-geojson-v8',
+    cacheName: 'addressgeocoder-geojson-v9',
     cacheControl: 'public, max-age=86400',
-    keyGenerator: (c) => `${c.req.url}|${hintState(c) ?? ''}`,
+    keyGenerator: (c) => {
+      const b = getBias(c);
+      return b && b.source === 'auto' ? `${c.req.url}|${b.lat},${b.lon}` : c.req.url;
+    },
   }),
   async (c) => {
+    const bias = getBias(c);
+    if (bias && bias.error) return geojson(c, collection([], { error: bias.error }), 400);
     const q = (c.req.query('q') || '').trim().slice(0, 200);
     if (q.length < 3) return geojson(c, collection([]));
     const t0 = Date.now();
     const geocode = await getGeocoder(c.env);
-    const { features, reads } = await geocode(q, hintState(c));
+    const { features, reads } = await geocode(q, bias);
     c.header('Server-Timing', `geocode;dur=${Date.now() - t0}`);
     c.header('X-Range-Reads', String(reads));
+    if (bias) c.header('X-Bias', `${bias.lat},${bias.lon};source=${bias.source}`);
     return geojson(c, collection(features));
   },
 );

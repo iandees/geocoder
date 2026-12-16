@@ -54,9 +54,13 @@ Lookup order in `worker/src/geocoder.js`:
    than typed). Up to 8 results.
 3. Otherwise, if enabled, the Census geocoder (`CENSUS_FALLBACK`).
 
+Rows are ranked by a score (ZIP match 8, city match 4, named-state match 2, plain house number 0.5), then, if there is
+a bias point, by distance from it (nearest first, squared equirectangular distance), then by blob order. The bias never
+removes a row.
+
 ## API
 
-`GET /v1/geocode?q=<text>[&state=XX]`
+`GET /v1/geocode?q=<text>[&lat=<deg>&lon=<deg>]`
 
 Returns `application/geo+json`: a FeatureCollection of Point features. It is empty if nothing matched or if `q` is
 shorter than 3 characters. Feature properties:
@@ -73,13 +77,18 @@ Census fallback features carry only `label` and `source`.
 Behavior to know about:
 
 - A house number is required. Street-only queries return nothing, by design.
-- `state` (two letters or a state name) defaults to the visitor's Cloudflare region for US visitors. It only ranks
-  results and never filters them. A state, ZIP or city named inside `q` does filter.
+- `lat` and `lon` (decimal degrees) are an optional bias point. Both are required together; if either is present and the
+  pair is not finite numbers with lat in [-90, 90] and lon in [-180, 180], the response is 400 with an `error` field.
+  Without them, US visitors get a bias from Cloudflare's approximate location (`request.cf.latitude` / `longitude`),
+  rounded to the nearest 0.5 degree so nearby visitors share cache entries; other visitors get none. The bias only
+  ranks results (nearest first, after the ZIP, city and state matches) and never filters them. A state, ZIP or city
+  named inside `q` does filter. There is no `state` parameter.
 - Prefix matching: `300 washington av` returns suggestions while the user is still typing.
 - The optional Census fallback (`CENSUS_FALLBACK=true`) is tried only when the index has no match for a query that has a
   house number and is not a partial street.
-- Response headers: `Server-Timing: geocode;dur=<ms>` and `X-Range-Reads: <n>`, the number of R2 range reads this
-  request made.
+- Response headers: `Server-Timing: geocode;dur=<ms>`, `X-Range-Reads: <n>`, the number of R2 range reads this
+  request made, and, when a bias was used, `X-Bias: <lat>,<lon>;source=query` (from the URL) or `;source=auto`
+  (Cloudflare location; the rounded values used for ranking).
 - On an internal error the response is a FeatureCollection with an `error` field and status 502. CORS is limited to
   `ALLOWED_ORIGIN`.
 
@@ -126,12 +135,13 @@ Worker settings are in `worker/wrangler.jsonc`: the R2 binding `INDEX`, and the 
 Local testing runs the geocoder against a local blob and a local `model.bin`, without the Worker runtime:
 
 ```sh
-node worker/test/local.mjs "300 Washington Ave N Minneapolis MN" [STATE] [--blob data/addresses.agb] [--model <path to model.bin>]
+node worker/test/local.mjs "123 main st" [--lat 44.98 --lon -93.27] [--blob data/addresses.agb] [--model <path to model.bin>]
 node worker/test/local.mjs --batch queries.jsonl [--out results.jsonl]
 ```
 
-Batch mode reads one `{"q","state","lon","lat"}` object per line and reports the hit rate (top result within 0.0005
-degrees), empty results and average range reads.
+With `--lat`/`--lon` each result is printed with its distance from the bias point. Batch mode reads one
+`{"q","lon","lat","bias_lat","bias_lon"}` object per line (`lon`/`lat` are the expected answer, the bias fields are
+optional) and reports the hit rate (top result within 0.0005 degrees), empty results and average range reads.
 
 ## Repo layout
 
@@ -153,7 +163,8 @@ are the original Minnesota-only prototype (about 1,000 gzipped JSON shards). The
 ## Known limitations
 
 - Street-only queries are not supported.
-- Identical addresses in different towns are told apart only by the state, ZIP or city in the query, or by the state hint.
+- Identical addresses in different towns are told apart only by the state, ZIP or city in the query, or ranked by distance from the bias point (`lat`/`lon`, or the visitor's
+  approximate location). With no bias the order among them is arbitrary but stable.
 - About 91,000 groups of the same address 0.5-2 km apart are kept as separate points.
 - Some rows have no city.
 - The Census fallback can return a different directional than the one asked for.
