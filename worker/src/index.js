@@ -43,11 +43,18 @@ function getBias(c) {
   return null;
 }
 
-const r2Reader = (env, key) => async (range) => {
-  const obj = await env.INDEX.get(key, { range });
-  if (!obj) throw new Error(`${key} missing from R2`);
-  return obj.arrayBuffer();
-};
+// Time spent waiting on R2 and the number of reads, per isolate; a request reports the difference in Server-Timing.
+// (Concurrent requests in one isolate share the counters, so a busy isolate over-reports; good enough to see where time goes.)
+const r2 = { ms: 0, n: 0 };
+async function r2Get(env, key, options) {
+  const t = Date.now();
+  try {
+    const obj = await env.INDEX.get(key, options);
+    if (!obj) throw new Error(`${key} missing from R2`);
+    return await obj.arrayBuffer();
+  } finally { r2.ms += Date.now() - t; r2.n++; }
+}
+const r2Reader = (env, key) => (range) => r2Get(env, key, { range });
 
 // The TIGER ranges blob, opened on the first request that has no exact match in the address index (see geocoder.js), so
 // requests the address index answers never read it. Same R2 binding; off unless RANGES_KEY is set. A failed open is retried
@@ -69,12 +76,9 @@ async function getRanges(env) {
 let geocoderReady;
 async function getGeocoder(env) {
   if (geocoderReady) return geocoderReady;
-  const readRange = r2Reader(env, env.BLOB_KEY);
-  const model = await env.INDEX.get('model.bin');
-  if (!model) throw new Error('model.bin missing from R2');
   const [blob, parser] = await Promise.all([
-    openBlob(readRange),
-    model.arrayBuffer().then((m) => loadParser(wasmModule, new Uint8Array(m))),
+    openBlob(r2Reader(env, env.BLOB_KEY)),
+    r2Get(env, 'model.bin').then((m) => loadParser(wasmModule, new Uint8Array(m))),
   ]);
   geocoderReady ??= createGeocoder({ blob, ranges: env.RANGES_KEY ? () => getRanges(env) : null, parser, fallback: env.CENSUS_FALLBACK === 'true' ? censusFallback : null });
   return geocoderReady;
@@ -106,10 +110,12 @@ v1.get(
     if (bias && bias.error) return geojson(c, collection([], { error: bias.error }), 400);
     const q = (c.req.query('q') || '').trim().slice(0, 200);
     if (q.length < 3) return geojson(c, collection([]));
-    const t0 = Date.now();
+    const t0 = Date.now(), ms0 = r2.ms, n0 = r2.n, cold = !geocoderReady;
     const geocode = await getGeocoder(c.env);
+    const t1 = Date.now();
     const { features, reads } = await geocode(q, bias);
-    c.header('Server-Timing', `geocode;dur=${Date.now() - t0}`);
+    // init: loading the model and index in a new isolate. r2: time waiting on R2 (desc = number of reads, including init's).
+    c.header('Server-Timing', `geocode;dur=${Date.now() - t0}, init;dur=${cold ? t1 - t0 : 0}, r2;dur=${r2.ms - ms0};desc="${r2.n - n0} reads"`);
     c.header('X-Range-Reads', String(reads));
     if (bias) c.header('X-Bias', `${bias.lat},${bias.lon};source=${bias.source}`);
     return geojson(c, collection(features));
