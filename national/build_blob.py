@@ -36,7 +36,7 @@ import duckdb
 ap = argparse.ArgumentParser()
 ap.add_argument('--index', default='data/national_index_v2')
 ap.add_argument('--out', default='data/addresses.agb')
-ap.add_argument('--work', default='/private/tmp/claude-501/s/048195673843/scratchpad/blob_work')
+ap.add_argument('--work', default='data/work/blob')
 ap.add_argument('--block-bytes', type=int, default=262144)
 ap.add_argument('--procs', type=int, default=8)
 ap.add_argument('--memory', default='24GB')

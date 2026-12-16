@@ -11,7 +11,7 @@ import { createGeocoder } from '../src/geocoder.js';
 const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(name); return i >= 0 ? args.splice(i, 2)[1] : dflt; };
 const blobPath = opt('--blob', 'data/addresses.agb');
-const modelPath = opt('--model', '/private/tmp/claude-501/s/048195673843/scratchpad/model/model.bin');
+const modelPath = opt('--model', 'model/model.bin');
 const batchPath = opt('--batch', null);
 const outPath = opt('--out', null);
 
