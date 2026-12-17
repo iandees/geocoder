@@ -15,11 +15,23 @@ function parseLine(line) {
   };
 }
 
-export async function openBlob(readRange, parse = parseLine) {
-  const t = new DataView(await readRange({ suffix: TRAILER_BYTES }));
+// Opening reads the last SUFFIX_BYTES of the file in one range read: the trailer and, if it fits, the whole index in front of
+// it (the layout is block ... | index | trailer, see national/build_blob.py). Current indexes are 467 KB (addresses), 230 KB
+// (ranges) and 0.4 KB (places) gzipped; 512 KiB covers the largest with about 12% to spare. A larger index costs one more read.
+// A file shorter than the suffix is returned whole, so the tail is then just shorter.
+const SUFFIX_BYTES = 512 * 1024;
+
+export async function openBlob(readRange, parse = parseLine, { suffixBytes = SUFFIX_BYTES } = {}) {
+  const tail = await readRange({ suffix: Math.max(suffixBytes, TRAILER_BYTES) });
+  if (tail.byteLength < TRAILER_BYTES) throw new Error('not an address blob');
+  const t = new DataView(tail, tail.byteLength - TRAILER_BYTES, TRAILER_BYTES);
   const magic = String.fromCharCode(t.getUint8(12), t.getUint8(13), t.getUint8(14), t.getUint8(15));
   if (magic !== 'AGB1') throw new Error('not an address blob');
-  const index = JSON.parse(await gunzip(await readRange({ offset: Number(t.getBigUint64(0, true)), length: t.getUint32(8, true) })));
+  const indexLength = t.getUint32(8, true);
+  const indexBytes = indexLength + TRAILER_BYTES <= tail.byteLength
+    ? tail.slice(tail.byteLength - TRAILER_BYTES - indexLength, tail.byteLength - TRAILER_BYTES)
+    : await readRange({ offset: Number(t.getBigUint64(0, true)), length: indexLength });
+  const index = JSON.parse(await gunzip(indexBytes));
   const { keys, offsets } = index;
   const cache = new Map();
   const blob = { reads: 0, rows: index.rows, blocks: keys.length };

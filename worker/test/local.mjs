@@ -41,8 +41,8 @@ async function fileReader(path) {
   const fh = await fs.promises.open(path, 'r');
   const size = (await fh.stat()).size;
   const readRange = async (r) => {
-    const offset = r.suffix !== undefined ? size - r.suffix : r.offset;
-    const length = r.suffix !== undefined ? r.suffix : r.length;
+    const length = r.suffix !== undefined ? Math.min(r.suffix, size) : r.length;   // a suffix longer than the file is the whole file
+    const offset = r.suffix !== undefined ? size - length : r.offset;
     const buf = Buffer.alloc(length);
     const { bytesRead } = await fh.read(buf, 0, length, offset);
     if (bytesRead !== length) throw new Error('short read');
