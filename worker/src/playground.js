@@ -32,6 +32,8 @@ body {
 header { padding: 14px 16px 10px; border-bottom: 1px solid var(--border); }
 h1 { margin: 0 0 2px; font-size: 1.25rem; }
 header p { margin: 0; color: var(--muted); }
+header nav { margin-top: 4px; display: flex; gap: 16px; font-size: 0.875rem; }
+header nav a { color: var(--accent); }
 main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .side { display: flex; flex-direction: column; min-height: 0; padding: 12px 16px; gap: 10px; overflow: auto; }
 .map-wrap { position: relative; min-height: 320px; flex: 1; border-top: 1px solid var(--border); }
@@ -102,6 +104,7 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
 <header>
   <h1>Address geocoder playground</h1>
   <p>Search US addresses from OpenAddresses and the National Address Database, and US cities and towns from the Census Bureau. Or click the map to find the addresses nearest a point.</p>
+  <nav aria-label="Project links"><a href="https://github.com/iandees/geocoder/blob/main/docs/api.md">API docs</a> <a href="https://github.com/iandees/geocoder">GitHub</a></nav>
 </header>
 <main>
   <section class="side" aria-label="Search">
