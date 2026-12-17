@@ -341,21 +341,123 @@ All 5,561 queries with nothing within 150 m returned an empty result. 1.9 ms of 
 the file read; the largest blocks, which are 121 KB gzipped / 608 KB raw, are in Philadelphia). Rebuild it with the command in
 "Rebuilding and deploying", step 9 (it took 15.5 minutes with 23.1 GB peak RAM on a machine that was also swapping; the prototype run took 9.3 minutes).
 
+### Administrative areas (fifth blob)
+
+`/v1/reverse` also says which state, county, place and county subdivision contain the point, from `data/admin.agb` (18.3 MB, 602
+blocks, 7.4 KB gzipped index), built by `admin/build_admin_blob.py` from the US Census Bureau's 2025 cartographic boundary files at
+1:500,000 (`https://www2.census.gov/geo/tiger/GENZ2025/shp/cb_2025_us_{state,county,place,cousub}_500k.zip`; public domain; the
+latest vintage that has all four). 72,280 areas: 56 states and territories, 3,235 counties and county equivalents, 32,629 places
+(incorporated places and CDPs), 36,360 county subdivisions. The files are clipped to the shoreline, so the ocean and the Great Lakes are in
+no area. The builder reads the zips with pyshp only (a download is data, never code), and takes its names from `places/build_places.py`
+(`clean_place`, `clean_subdivision`), so `Minneapolis city` is `Minneapolis`, kind `city`, here and in the places blob.
+
+- **County subdivision** is the Census term for the legal or statistical divisions of a county: functioning towns and townships (New
+  England, NY, NJ, PA and the Midwest, FUNCSTAT `A` in the 2026 Gazetteer, which the builder reads for the flag), and statistical ones
+  everywhere else (county census divisions, "CCD"s, census subareas in Alaska, barrios in Puerto Rico, districts). Both are in the
+  blob; `functioning` tells them apart and only a functioning one can be the label. A subdivision the Gazetteer does not list
+  (116 of 179 are taken as functioning because they are townships, towns, villages or boroughs, 110 of them Arkansas townships) is
+  classified by its kind. A subdivision with `functioning: false` can still be a government that is consolidated with a place
+  (Hartford, CT) or the part of a city that is its own place (Minneapolis): the place is then the label.
+- **Tiling.** The world is a quadtree. A cell is split until the polygons clipped to it are about 100 KB (before gzip) or less, giving
+  602 cells (depth 1 to 9, i.e. 180 to 0.7 degrees of longitude wide; 565 of them are 2.8, 1.4 or 0.7 degrees). A cell is one block of the same AGB1
+  container as the others: for every area of every layer that touches the cell, its attributes and either its polygon clipped to the
+  cell or "covers the whole cell". Cells with nothing in them are not written. So one range read answers a query for all four layers,
+  and a point that falls between blocks (the open sea, Canada) needs none. The key of a point is its Morton (Z-order) cell index at
+  depth 18; the index holds the first and the end key of each block, and the reader finds the block by binary search and checks the
+  end. The format is documented in the docstring of the builder.
+- **Encoding.** Coordinates are quantized to 1e-5 degrees (1.1 m) relative to the cell's corner and delta-coded as zigzag varints, with
+  a bounding box per polygon so the reader skips most polygons without decoding them; rings are not repeated at the end, a ring is
+  implicitly closed. A point is inside an area when it is in an odd number of its rings by even-odd ray casting, which handles holes and
+  multipolygons. The index has an `admin` member (`format`, `scale`, `depth`, `ends`, `kinds`, `states`, `vintage`, `tolerance_deg`);
+  `worker/src/admin.js` refuses a blob without it, and the reverse reader refuses this blob (it has no `spatial`).
+- **Simplification.** Each layer is simplified once with `shapely.coverage_simplify` at 0.0003 degrees (33 m of latitude), which keeps
+  the shared borders of neighbouring polygons identical (no gap, no overlap inside a layer). The 500k files are already generalized,
+  so this only removes 6% of their 6.4 million vertices (5.9 million left): the worst error measured is 2.8 m. A tolerance of 0.001
+  was tried on the same 24,000 points: the blob is 2.5 MB smaller (15.7 MB), 99.3% to 99.7% of all points are right instead of 99.8% to
+  99.9%, and errors reach 53 m, so it was not used. Where two layers share a border (a county line and a place's edge) they are
+  simplified separately and can differ by a few metres, as the Census files already do.
+- **Accuracy**, `admin/validate_admin.py` with 24,000 points (6,000 addresses sampled from `data/national_index_v2`, 6,000 points
+  0-60 m from the boundary of a random polygon of a random layer, 4,800 rural points over the lower 48, Alaska, Hawaii, Puerto Rico and
+  the Pacific territories, 1,200 points exactly on tile edges, 6,000 over the sea, the lakes, Canada and Mexico), against exact
+  point-in-polygon on the unsimplified shapefile polygons:
+
+  | layer | addresses | rural | tile edges | outside the US | 0-60 m from a boundary | all | worst error |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | state | 100% | 100% | 100% | 100% | 99.73% (16 wrong) | 99.93% | 0.4 m |
+  | county | 100% | 100% | 100% | 100% | 99.38% (37) | 99.85% | 0.6 m |
+  | place | 100% | 100% | 100% | 100% | 99.57% (26) | 99.89% | 2.8 m |
+  | county subdivision | 100% | 100% | 100% | 100% | 99.15% (51) | 99.79% | 0.6 m |
+
+  Every disagreement is a boundary point (the "all" column is pulled down by the 25% of adversarial boundary points; away from a
+  boundary the answer was right for all 18,000 other points in every layer) and is within 2.8 m of the true boundary, well inside
+  the tolerance. One block read for 19,844 queries, none for the other 4,156 (no block there), never two. 0.33 ms of CPU per
+  query in Node (0.23 ms wall, including the gunzip and the file read, no block cache; `blob.at()` with the label 0.33 ms).
+  Blob 18,250,299 bytes, 602 blocks, gzipped blocks 26 KB median, 72 KB at p99, at most 76.5 KB (93 KB raw), the largest in the
+  Fresno-Merced area (cell -120.94 36.56 -118.13 37.97). Build: `admin/build_admin_blob.py`, 22 seconds, 1.45 GB of RAM peak.
+- **Limits.** The boundaries are the 2025 vintage at 1:500,000. A place incorporated, annexed or renamed since is not as the Census
+  has it now (the places blob is built from the 2026 Gazetteer, one year newer, so a name found there can lack a polygon here),
+  500k generalization puts a boundary tens of metres from the surveyed line, and a point within a few metres of a boundary can be
+  on either side. The files are clipped to the shoreline, so a point on a pier, in tidal flats or at sea is in no area, and the big
+  lakes are in none of the states that border them (Lake Michigan: `admin` is `{}`). In the 2025 files Connecticut has no counties,
+  only its nine planning regions, which are returned as `county` (`Capitol Planning Region`, `05000US09110`); a consumer that
+  still uses the old Connecticut county geoids (`05000US09003`) will not match them.
+
 ## API
 
-`GET /v1/reverse?lat=<deg>&lon=<deg>[&limit=<1..10>][&radius=<metres>]`
+`GET /v1/reverse?lat=<deg>&lon=<deg>[&limit=<1..10>][&radius=<metres>][&layers=address,admin]`
 
-The nearest address points to a coordinate. Returns `application/geo+json`: a FeatureCollection of Point features, nearest first,
+The nearest address points to a coordinate, and the administrative areas that contain it. Returns `application/geo+json`: a FeatureCollection of Point features, nearest first,
 empty if nothing is within `radius`. `limit` defaults to 1 (max 10). `radius` is in metres, default 100, max 150 (see the guarantee
 above). Each feature has the same properties as an address result of `/v1/geocode` (`label`, `source` `oa` or `nad`,
 `accuracy: "point"`, `housenumber`, `street`, `city`, `state`, `postcode`, built by the same code) plus `distance`, the distance in
 metres from the query point rounded to 0.1. A missing or out-of-range `lat`/`lon` (lat -90..90, lon -180..180), or a bad `limit`
 or `radius`, is a 400 with an `error` field. If `REVERSE_KEY` is unset or the blob is not in R2 the response is a 503 with an
-`error` field, and the rest of the Worker is not affected. Headers: `Server-Timing`, `X-Range-Reads` (1 for an uncached block, 0
-if the isolate already had it), CORS as for `/v1/geocode`; responses are cached for a day.
+`error` field, and the rest of the Worker is not affected. Headers: `Server-Timing` (with `admin;dur=` when the admin lookup ran),
+`X-Range-Reads` (the uncached block reads of both lookups: 0 to 2), CORS as for `/v1/geocode`; responses are cached for a day.
+
+`layers` is a comma-separated subset of `address,admin` (default both, case-insensitive); anything else is a 400. `layers=admin`
+skips the address read (and needs no `REVERSE_KEY`: the features are empty), `layers=address` skips the admin read and leaves out
+the `admin` member. With both, the two lookups run in parallel.
+
+The response also has a top-level `admin` member on the FeatureCollection (a foreign member; the features are unchanged), from
+`data/admin.agb` (see "Administrative areas"), also where there is no address within 150 m:
+
+```json
+"admin": {
+  "label": "Minneapolis, Hennepin County, MN",
+  "state": {"name": "Minnesota", "abbr": "MN", "geoid": "04000US27"},
+  "county": {"name": "Hennepin County", "geoid": "05000US27053"},
+  "place": {"name": "Minneapolis", "kind": "city", "geoid": "16000US2743000"},
+  "county_subdivision": {"name": "Minneapolis", "kind": "city", "geoid": "06000US2705343000", "functioning": false}
+}
+```
+
+- `state`, `county`, `place` and `county_subdivision` are left out when the point is in none of that layer (no `place` in
+  unincorporated land, no `county_subdivision` in a few places). Names are cleaned like the places blob's (`Minneapolis`, kind `city`;
+  `Jackson`, kind `township`); counties and states keep their Census names (`Hennepin County`, `Orleans Parish`, `Anchorage Municipality`).
+  `geoid` is the Census Reporter form, `04000US`, `05000US`, `16000US` and `06000US` plus the Census GEOID. `functioning` is true for a
+  county subdivision that is a functioning government (the towns and townships of New England, NY, NJ, PA and the Midwest) and false
+  for a statistical one (CCDs, census subareas, unorganized territory; also the "city" subdivisions of states where a city is a place
+  too, such as Minneapolis).
+- `label` is the most specific sensible display string: the place; else a functioning county subdivision (`Jackson Township`, a
+  township is written with the word, a town, village or borough is not); then the county; then the state's abbreviation. The county
+  is added to a place or subdivision label unless it only repeats the place's name (`San Francisco, CA`, `Richmond, VA`, `Anchorage,
+  AK`, `New York, NY`) or the state's (`Washington, DC`); the county is always in the `county` member. No place and no functioning
+  subdivision gives `Nye County, NV`; a state alone never appears when the point is in a county. Statistical subdivisions never
+  make the label.
+- `admin` is `{}` when the point is in no area (open ocean, the Great Lakes, Canada and Mexico: the boundaries are clipped to the
+  shoreline). The member is absent when `admin` was not asked for, `ADMIN_KEY` is unset, or the blob is missing or unreadable: admin
+  is best effort and never turns a 200 into an error (in that last case the response is `Cache-Control: no-store`, so it is not cached
+  for a day; with `layers=admin` alone, which has nothing else to give, it is a 503).
+- District of Columbia: the state, the county (`District of Columbia`, `05000US11001`) and the place (`Washington`, `16000US1150000`)
+  all exist; the label is `Washington, DC`. Puerto Rico: the county is the municipio (`San Juan Municipio`, `05000US72127`), the place is a
+  `comunidad` or `zona urbana`, the county subdivision a `barrio`; the label is `San Juan, PR`. American Samoa, Guam, the Northern
+  Marianas and the Virgin Islands are in the blob the same way (islands, districts and villages as the Census defines them). Connecticut's
+  counties are the Census's 2025 planning regions.
 
 ```sh
 curl 'https://geocoder.mapki.com/v1/reverse?lat=44.9817&lon=-93.27&limit=2'
+curl 'https://geocoder.mapki.com/v1/reverse?lat=44.9817&lon=-93.27&layers=admin'
 ```
 
 `GET /v1/geocode?q=<text>[&lat=<deg>&lon=<deg>]`
@@ -415,8 +517,8 @@ mode) runs `/v1/reverse` at that point with `limit=5&radius=150`. `GET /health` 
 An R2 range read costs 200-400 ms; the Worker's own CPU is a few ms. So every R2 read goes through the colo's Cache API first
 (`worker/src/edgecache.js`), and a blob is opened with one read instead of two.
 
-- Opening a blob is one suffix read of the last 512 KiB (16 KiB for places), which holds the 16-byte trailer and the whole
-  gzipped index in front of it. Index sizes today: addresses 467,487 bytes, ranges 230,154, places 404; 512 KiB covers the
+- Opening a blob is one suffix read of the last 512 KiB (16 KiB for places, 64 KiB for admin), which holds the 16-byte trailer and the whole
+  gzipped index in front of it. Index sizes today: addresses 467,487 bytes, ranges 230,154, places 404, admin 7,426; 512 KiB covers the
   largest with about 12% to spare, and a bigger index only costs a second read.
 - Data blocks are cached for a year under a synthetic URL `https://r2-cache.invalid/<CACHE_EPOCH>/<r2 key>/<etag>/<offset>-<length>`,
   as the compressed bytes R2 stores (`application/octet-stream`, no Content-Encoding, explicit `Cache-Control`). The etag
@@ -502,16 +604,26 @@ Run everything from the repo root. Python is run as `uv run --no-project --with 
    ```sh
    node reverse/validate_reverse.mjs --blob data/reverse.agb
    ```
-10. Deploy the Worker:
+10. Build and upload the administrative areas blob (optional; see "Administrative areas"; without it `/v1/reverse` answers addresses
+   only). It downloads the four Census boundary files it does not find in `data/admin_raw` or `data/places_raw/cb2025` (about 80 MB),
+   reads `2026_Gaz_cousubs_national.zip` from `data/places_raw` (step 8), and takes under a minute and 1.5 GB of RAM:
+   ```sh
+   uv run --no-project --with shapely --with pyshp --with numpy python -I admin/build_admin_blob.py   # -> data/admin.agb (18.3 MB)
+   uv run --no-project --with shapely --with pyshp --with numpy --with duckdb python -I admin/validate_admin.py   # prints the table quoted above
+   uv run --with=awscli aws s3 cp data/admin.agb s3://<bucket>/admin-v1.agb --endpoint-url https://<account id>.r2.cloudflarestorage.com
+   ```
+   The key must match `ADMIN_KEY` in `worker/wrangler.jsonc`. A new boundary vintage or a changed block format gets a new key
+   (`admin-v2.agb`) and a changed `ADMIN_KEY`, so the running Worker keeps working until the deploy.
+11. Deploy the Worker:
    ```sh
    cd worker && wrangler deploy
    ```
 
 Worker settings are in `worker/wrangler.jsonc`: the R2 binding `INDEX`, and the vars `BLOB_KEY`, `RANGES_KEY`, `PLACES_KEY`,
-`REVERSE_KEY`, `ALLOWED_ORIGIN`, `CENSUS_FALLBACK` and `CACHE_EPOCH` (bump it when overwriting an object in place, `model.bin` included, so the
+`REVERSE_KEY`, `ADMIN_KEY`, `ALLOWED_ORIGIN`, `CENSUS_FALLBACK` and `CACHE_EPOCH` (bump it when overwriting an object in place, `model.bin` included, so the
 colos' edge-cached copies are not used; see "R2 reads and the edge cache"). To publish a new blob without downtime, upload it under a new key and change `BLOB_KEY`
-(or `RANGES_KEY`, `PLACES_KEY`, `REVERSE_KEY`). The response cache name (`addressgeocoder-geojson-v14` in `index.js`) is bumped when response
-shapes change, so a deploy does not serve day-old cached answers.
+(or `RANGES_KEY`, `PLACES_KEY`, `REVERSE_KEY`, `ADMIN_KEY`). The response cache names (`addressgeocoder-geojson-v16`, `addressgeocoder-reverse-v2`
+in `index.js`) are bumped when response shapes change, so a deploy does not serve day-old cached answers.
 
 Local testing runs the geocoder against local blobs and a local `model.bin`, without the Worker runtime:
 
@@ -519,10 +631,13 @@ Local testing runs the geocoder against local blobs and a local `model.bin`, wit
 node worker/test/local.mjs "123 main st" [--lat 44.98 --lon -93.27] [--blob data/addresses.agb] [--model <path to model.bin>]
                            [--ranges data/ranges.agb | --no-ranges] [--places data/places.agb | --no-places] [--no-index]
 node worker/test/local.mjs --batch queries.jsonl [--out results.jsonl]
-node worker/test/local.mjs --reverse "44.9817,-93.27" [--reverse-blob data/reverse.agb] [--radius 100] [--limit 3]
+node worker/test/local.mjs --reverse "44.9817,-93.27" [--reverse-blob data/reverse.agb] [--admin-blob data/admin.agb]
+                           [--layers address,admin] [--radius 100] [--limit 3]
 ```
 
-`--reverse` needs only the reverse blob (no model, no other blob) and prints each address with its distance.
+`--reverse` needs only the reverse and admin blobs (no model, no other blob) and prints the admin label and areas, then each address
+with its distance. The admin blob defaults to `data/admin.agb` and is skipped if that file is missing; `--layers admin` needs no
+reverse blob.
 
 `data/ranges.agb` and `data/places.agb` are used by default when they exist (a place result also prints its kind, geoid and
 population). `--no-index` replaces the address blob with an empty one, so the TIGER
@@ -539,6 +654,8 @@ optional) and reports the hit rate (top result within 0.0005 degrees), empty res
 - `national/`: `build_national.py`, `build_blob.py`, `normalize_cli.mjs`.
 - `reverse/`: `build_reverse_blob.py` (with `hilbert.py` and `halo.py`) builds the reverse blob; `validate_reverse.mjs` with
   `make_validation_queries.py` checks it against exact ground truth. The Worker reads it with `worker/src/reverse.js`.
+- `admin/`: `build_admin_blob.py` builds the administrative areas blob; `validate_admin.py` (with `validate_admin.mjs`) checks it
+  against exact point-in-polygon. The Worker reads it with `worker/src/admin.js`.
 - `places/`: `build_places.py`, which builds the places blob from the Census Gazetteer and ACS (the Worker reads it with
   `worker/src/places.js`).
 - `nad/` and `extract_us.sql`: source extraction.
