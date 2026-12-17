@@ -1,4 +1,4 @@
-# addressgeocoder
+# geocoder
 
 A "cloud native" geocoder for the United States: forward address search with type-ahead, place names, and reverse
 geocoding with administrative areas. A Cloudflare Worker serves everything from static blobs in Cloudflare R2, with
