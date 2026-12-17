@@ -16,7 +16,7 @@ import { openBlob } from './blob.js';
 import { parseRangeLine } from './ranges.js';
 import { parsePlaceLine } from './places.js';
 import { loadParser } from './parser.js';
-import { r2Reader, readModel, newRequestStats, requestStats, withRequest, takeStale } from './edgecache.js';
+import { r2Reader, readModel, newRequestStats, requestStats, withRequest, takeStale, StaleBlobError } from './edgecache.js';
 import { createGeocoder, censusFallback } from './geocoder.js';
 import { PLAYGROUND_HTML } from './playground.js';
 
@@ -89,6 +89,8 @@ async function getGeocoder(env) {
   return geocoderReady;
 }
 
+const resetBlobs = () => { geocoderReady = rangesReady = placesReady = undefined; };
+
 const app = new Hono();
 
 // Browsers on the site call this directly; everything else is same-origin or server-side
@@ -114,7 +116,7 @@ v1.get(
   }),
   async (c) => {
     const stats = requestStats();
-    if (takeStale()) geocoderReady = rangesReady = placesReady = undefined; // an object was overwritten in R2: open them again
+    if (takeStale()) resetBlobs(); // an object was overwritten in R2: open them again
     const bias = getBias(c);
     if (bias && bias.error) return geojson(c, collection([], { error: bias.error }), 400);
     const q = (c.req.query('q') || '').trim().slice(0, 200);
@@ -122,7 +124,15 @@ v1.get(
     const t0 = Date.now(), cold = !geocoderReady;
     const geocode = await getGeocoder(c.env);
     const t1 = Date.now();
-    const { features } = await geocode(q, bias);
+    let features;
+    try {
+      ({ features } = await geocode(q, bias));
+    } catch (e) {
+      if (!(e instanceof StaleBlobError)) throw e;
+      takeStale();
+      resetBlobs(); // the object was overwritten in R2 after this isolate opened it: open it again, once
+      ({ features } = await (await getGeocoder(c.env))(q, bias));
+    }
     // init: loading the model and index in a new isolate. r2: time waiting on R2 (desc = number of reads, including init's).
     // edge: time in the colo's Cache API lookups (desc = number of hits; those reads did not go to R2).
     c.header('Server-Timing', `geocode;dur=${Date.now() - t0}, init;dur=${cold ? t1 - t0 : 0}, r2;dur=${stats.r2ms};desc="${stats.r2n} reads", `
