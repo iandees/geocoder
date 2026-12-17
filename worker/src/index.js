@@ -91,6 +91,15 @@ async function getGeocoder(env) {
 
 const resetBlobs = () => { geocoderReady = rangesReady = placesReady = undefined; };
 
+// Opens the places index for a query without digits (a place name), else the ranges index, or with `other` the one the query
+// probably does not need. Best effort: null when that blob is off or open already, and a failure is swallowed (the request that
+// really needs it opens it again). With the edge cache an open is usually a cache hit; the keeper is the finished blob only.
+function openIndex(env, q, other = false) {
+  const places = /\d/.test(q) === other;
+  const get = places ? env.PLACES_KEY && !placesReady && getPlaces : env.RANGES_KEY && !rangesReady && getRanges;
+  return get ? get(env).catch(() => {}) : null;
+}
+
 const app = new Hono();
 
 // Browsers on the site call this directly; everything else is same-origin or server-side
@@ -116,12 +125,15 @@ v1.get(
   }),
   async (c) => {
     const stats = requestStats();
-    if (takeStale()) resetBlobs(); // an object was overwritten in R2: open them again
+    if (takeStale()) resetBlobs(); // another request found an object overwritten in R2: open them again
     const bias = getBias(c);
     if (bias && bias.error) return geojson(c, collection([], { error: bias.error }), 400);
     const q = (c.req.query('q') || '').trim().slice(0, 200);
     if (q.length < 3) return geojson(c, collection([]));
     const t0 = Date.now(), cold = !geocoderReady;
+    // A new isolate opens the index this query will probably need (places without digits, else ranges) while the model and the
+    // address index load, and the other one after the response is sent. Each of these only keeps its own finished result.
+    const early = cold ? openIndex(c.env, q) : null;
     const geocode = await getGeocoder(c.env);
     const t1 = Date.now();
     let features;
@@ -139,6 +151,7 @@ v1.get(
       + `edge;dur=${stats.edgems};desc="${stats.edgeHits} hits"`);
     c.header('X-Range-Reads', String(stats.blockReads));
     if (bias) c.header('X-Bias', `${bias.lat},${bias.lon};source=${bias.source}`);
+    if (cold) c.executionCtx.waitUntil(Promise.all([early, openIndex(c.env, q, true)]));
     return geojson(c, collection(features));
   },
 );
