@@ -8,7 +8,18 @@
   "r2_buckets": [
     { "binding": "INDEX", "bucket_name": "addressgeocoder-index" }
   ],
+  // Per-client limit on uncached /v1 requests, keyed by client IP (src/ratelimit.js). The numbers are fixed here (period must be 10 or 60 seconds).
+  // namespace_id is an arbitrary positive integer, as a string, unique within the account; it creates nothing.
+  "ratelimits": [
+    { "name": "RATE_LIMITER", "namespace_id": "4210", "simple": { "limit": 60, "period": 10 } }
+  ],
+  // Global daily R2 read budget counter (src/budget.js). One SQLite-backed instance, created by the first deploy's migration.
+  "durable_objects": {
+    "bindings": [{ "name": "BUDGET", "class_name": "BudgetCounter" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BudgetCounter"] }],
   "vars": {
+    "DAILY_R2_READ_BUDGET": "1000000",
     "CACHE_EPOCH": "1",
     "ALLOWED_ORIGIN": "https://censusreporter.org",
     "CENSUS_FALLBACK": "true",
