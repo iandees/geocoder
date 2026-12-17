@@ -5,7 +5,8 @@
 //   https://r2-cache.invalid/<CACHE_EPOCH>/<r2 key>/<etag>/<offset>-<length>
 // The etag is the version. It is learned when a blob is opened (the open's suffix read returns it at no extra cost) and every
 // later read of that blob uses it, so a blob overwritten in place has new etag, hence new cache keys, and old entries are never
-// served for it. As a guard, a block read from R2 also carries `onlyIf: {etagMatches}`; if the object changed since it was
+// served for it. The open itself (the suffix read with the trailer and index, which is where the etag comes from) and the model
+// are cached too, but only for OPEN_TTL seconds, under keys without an etag. As a guard, a block read from R2 also carries `onlyIf: {etagMatches}`; if the object changed since it was
 // opened the read fails with StaleBlobError and index.js drops its opened blobs so the next request opens them again.
 //
 // Entries hold the bytes exactly as stored in R2 (gzip'd blocks, never decoded here), as application/octet-stream without a
@@ -22,6 +23,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 export const CACHE_NAME = 'addressgeocoder-r2-v1';
 const ORIGIN = 'https://r2-cache.invalid';
 const BLOCK_TTL = 31536000; // blocks are immutable for a given etag
+// Opens (trailer + index) and the model have no etag in their key, so they expire quickly: an object overwritten in place is
+// picked up within this many seconds, at the cost of one R2 read of each per colo per period.
+const OPEN_TTL = 300;
+const MODEL_KEY = 'model.bin';
 
 const als = new AsyncLocalStorage();
 
@@ -35,6 +40,8 @@ export const requestStats = () => als.getStore() ?? newRequestStats(null);
 
 export class StaleBlobError extends Error {}
 
+// R2 keys whose next open (or model read) must skip the cache: set when a block read finds the object changed. Strings only.
+const refresh = new Set();
 let staleSeen = false;
 /** True once, after a stale blob was detected: the caller drops its opened blobs so they are reopened. */
 export function takeStale() {
@@ -90,8 +97,17 @@ export function r2Reader(env, key) {
   let etag = null;
   return async function readRange(range) {
     if (range.suffix !== undefined) {
+      // The open is the one step that is not keyed by the etag (it is where the etag comes from), so its entry is short-lived.
+      const openUrl = url(`open/${range.suffix}`);
+      if (!refresh.has(key)) {
+        const hit = await edgeGet(openUrl);
+        const cachedEtag = hit && hit.headers.get('X-R2-Etag');
+        if (cachedEtag) { etag = cachedEtag; return hit.buf; }
+      }
       const r = await r2Read(env, key, { range: { suffix: range.suffix } }, 'open');
       etag = r.etag;
+      refresh.delete(key);
+      edgePut(openUrl, r.buf, OPEN_TTL, { 'X-R2-Etag': etag });
       return r.buf;
     }
     if (etag === null) throw new Error('read before open');
@@ -100,6 +116,8 @@ export function r2Reader(env, key) {
     if (hit) return hit.buf;
     const r = await r2Read(env, key, { range: { offset: range.offset, length: range.length }, onlyIf: { etagMatches: etag } }, 'block');
     if (!r) {
+      refresh.add(key);
+      refresh.add(MODEL_KEY);
       staleSeen = true;
       throw new StaleBlobError(`${key} changed since it was opened`);
     }
@@ -108,8 +126,15 @@ export function r2Reader(env, key) {
   };
 }
 
-/** The parser model: one whole-object read. */
-export async function readModel(env, key) {
+/** The parser model (model.bin, 18 MB): the whole object, from the colo cache if it has it (short-lived, like an open). */
+export async function readModel(env, key = MODEL_KEY) {
+  const modelUrl = `${ORIGIN}/${env.CACHE_EPOCH || '0'}/model/${encode(key)}`;
+  if (!refresh.has(key)) {
+    const hit = await edgeGet(modelUrl);
+    if (hit) return hit.buf;
+  }
   const r = await r2Read(env, key, undefined, 'model');
+  refresh.delete(key);
+  edgePut(modelUrl, r.buf, OPEN_TTL);
   return r.buf;
 }
