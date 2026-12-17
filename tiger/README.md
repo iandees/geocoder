@@ -16,7 +16,7 @@ R tiger/mask.py        --states MN,OK            # coverage mask -> data/tiger_i
 R tiger/validate.py    --state MN [--mask-eval] [--tags a,b]   # accuracy + mask comparison, held-out tiles
 ```
 
-Work dir default `/private/tmp/claude-501/s/048195673843/scratchpad/tiger_work` (override `--work` or `$TIGER_WORK`):
+Work dir default `data/tiger_work` (override `--work` or `$TIGER_WORK`):
 `raw/<year>/<ST>/` downloads, `db/<ST>.duckdb` edges, `synth/` unmasked points. Delete `raw/` after loading.
 Year defaults to 2026 (latest with ADDRFEAT; 3227 counties, 2025 also exists). MN: 87 counties, OK: 77. Runtime for MN
 (77M points): interpolate ~45 s, mask ~10 s, on a 14-core Mac.

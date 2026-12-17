@@ -11,8 +11,7 @@ from normalize import norm_street, norm_city, DIRS, TYPES  # noqa: E402,F401
 DATA = REPO / 'data'
 OA_DIR = DATA / 'us_by_state_v2'  # v2 recovers rows whose region held a source path (e.g. 'us/ok/acog-counties')
 OUT_DIR = DATA / 'tiger_interp'
-DEFAULT_WORK = Path(os.environ.get(
-    'TIGER_WORK', '/private/tmp/claude-501/s/048195673843/scratchpad/tiger_work'))
+DEFAULT_WORK = Path(os.environ.get('TIGER_WORK', DATA / 'tiger_work'))
 BASE_URL = 'https://www2.census.gov/geo/tiger'
 DEFAULT_YEAR = 2026
 
