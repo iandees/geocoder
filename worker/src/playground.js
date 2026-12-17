@@ -68,6 +68,9 @@ button:hover { background: var(--hover); }
 .stats { font-size: 0.85rem; color: var(--muted); min-height: 1.3em; font-variant-numeric: tabular-nums; }
 .status { color: var(--muted); padding: 8px 0; }
 .status.error { color: var(--error); }
+.admin { border: 1px solid var(--border); border-radius: 6px; background: var(--panel); padding: 8px 10px; }
+.admin[hidden] { display: none; }
+.adminlabel { font-weight: 600; }
 ul#results { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 6px; }
 ul#results:empty { display: none; }
 #results li { padding: 8px 10px; cursor: pointer; border-bottom: 1px solid var(--border); }
@@ -119,6 +122,7 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     </fieldset>
     <div class="examples" id="examples"><span>Try:</span></div>
     <div class="stats" id="stats" aria-live="polite"></div>
+    <div class="admin" id="admin" aria-label="Administrative areas" hidden></div>
     <div class="status" id="status" role="status">Type a house number and street, or a city or town name.</div>
     <ul id="results" role="listbox" aria-label="Results"></ul>
     <details id="rawpanel">
@@ -207,6 +211,25 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
   biasClearEl.addEventListener('click', clearBias);
 
   function setStatus(text, isError) { statusEl.textContent = text; statusEl.className = 'status' + (isError ? ' error' : ''); statusEl.hidden = !text; }
+
+  // The "admin" member of a reverse response, above the address list: the label, then the state, county, place and county
+  // subdivision with their geoids. {} (open water, outside the US) says so; null (a geocode response, an error) hides the box.
+  function showAdmin(a) {
+    var box = $('admin');
+    box.textContent = '';
+    box.hidden = !a;
+    if (!a) return;
+    var head = document.createElement('div'); head.className = 'adminlabel';
+    head.textContent = a.label || 'No administrative area here (open water or outside the US).';
+    box.appendChild(head);
+    [['state', 'State'], ['county', 'County'], ['place', 'Place'], ['county_subdivision', 'Subdivision']].forEach(function (k) {
+      var x = a[k[0]];
+      if (!x) return;
+      var row = document.createElement('div'); row.className = 'meta';
+      row.textContent = k[1] + ': ' + x.name + (x.kind ? ' (' + x.kind + ')' : '') + (x.functioning === false ? ' [statistical]' : '') + ' \\u00b7 ' + x.geoid;
+      box.appendChild(row);
+    });
+  }
 
   function clearResults() {
     markers.forEach(function (m) { m.remove(); });
@@ -297,7 +320,7 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     var q = qEl.value.trim();
     if (controller) controller.abort();
     if (q.length < 3) {
-      seq++; controller = null; clearResults(); statsEl.textContent = '';
+      seq++; controller = null; clearResults(); showAdmin(null); statsEl.textContent = '';
       setStatus('Type a house number and street, or a city or town name.', false);
       return;
     }
@@ -343,16 +366,17 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
       var n = body && body.features ? body.features.length : 0;
       statsEl.textContent = 'HTTP ' + r.res.status + ' \\u00b7 server ' + (st ? st[1] + ' ms' : 'n/a') + ' \\u00b7 range reads ' + (reads == null ? 'n/a' : reads) + ' \\u00b7 bias ' + (xbias || 'none') + ' \\u00b7 round trip ' + ms + ' ms \\u00b7 ' + n + ' feature' + (n === 1 ? '' : 's');
       if (!r.res.ok || !body) {
-        clearResults();
+        clearResults(); showAdmin(null);
         setStatus('Error ' + r.res.status + ': ' + ((body && body.error) || r.text.slice(0, 200) || 'request failed'), true);
         return;
       }
       render(body, stay);
+      showAdmin(body.admin || null);
       setStatus(n ? '' : emptyText, false);
     }).catch(function (err) {
       if (err && err.name === 'AbortError') return;
       if (mine !== seq) return;
-      clearResults(); statsEl.textContent = '';
+      clearResults(); showAdmin(null); statsEl.textContent = '';
       setStatus('Network error: ' + (err && err.message ? err.message : err), true);
     });
   }
