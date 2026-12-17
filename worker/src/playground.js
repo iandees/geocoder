@@ -58,6 +58,10 @@ button { cursor: pointer; }
   box-shadow: 0 1px 4px rgba(0,0,0,0.5); cursor: grab; padding: 0; border-radius: 3px;
 }
 .biasmarker:active { cursor: grabbing; }
+.clickmode { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin: 0; padding: 0; border: 0; font-size: 0.875rem; color: var(--muted); }
+.clickmode legend { float: left; padding: 0; margin-right: 12px; }
+.clickmode label { color: var(--text); cursor: pointer; }
+.querymarker { width: 22px; height: 22px; border-radius: 50%; border: 3px solid var(--error); background: transparent; box-shadow: 0 0 0 1px var(--accent-text), inset 0 0 0 1px var(--accent-text); pointer-events: none; }
 button:hover { background: var(--hover); }
 .examples { font-size: 0.875rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
 .examples button { padding: 2px 8px; font-size: 0.85rem; border-radius: 999px; background: var(--panel); }
@@ -94,7 +98,7 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
 <body>
 <header>
   <h1>Address geocoder playground</h1>
-  <p>Search US addresses from OpenAddresses and the National Address Database, and US cities and towns from the Census Bureau.</p>
+  <p>Search US addresses from OpenAddresses and the National Address Database, and US cities and towns from the Census Bureau. Or click the map to find the addresses nearest a point.</p>
 </header>
 <main>
   <section class="side" aria-label="Search">
@@ -108,6 +112,11 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
       <output id="bias" aria-live="polite">Bias: automatic (your approximate location)</output>
       <button type="button" id="biasclear" hidden>Clear</button>
     </div>
+    <fieldset class="clickmode">
+      <legend>A map click:</legend>
+      <label><input type="radio" name="clickmode" value="bias" checked> sets the bias point</label>
+      <label><input type="radio" name="clickmode" value="reverse"> finds the nearest addresses</label>
+    </fieldset>
     <div class="examples" id="examples"><span>Try:</span></div>
     <div class="stats" id="stats" aria-live="polite"></div>
     <div class="status" id="status" role="status">Type a house number and street, or a city or town name.</div>
@@ -143,7 +152,7 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
       center: [-98.5, 39.5], zoom: 3
     });
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
-    // A click on empty map sets the bias point. MapLibre does not fire click after a drag-pan, and the extra checks
+    // A click on empty map sets the bias point or, in the other click mode, runs a reverse lookup there. MapLibre does not fire click after a drag-pan, and the extra checks
     // below also ignore clicks that end a gesture or land on a result / bias marker.
     var lastMoveEnd = 0;
     map.on('moveend', function () { lastMoveEnd = Date.now(); });
@@ -151,7 +160,9 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
       var t = e.originalEvent && e.originalEvent.target;
       if (t && t.closest && t.closest('.marker, .biasmarker')) return;
       if (map.isMoving() || Date.now() - lastMoveEnd < 150) return;
-      setBias(e.lngLat.lat, e.lngLat.lng, true);
+      var mode = document.querySelector('input[name=clickmode]:checked');
+      if (mode && mode.value === 'reverse') reverse(e.lngLat.lat, e.lngLat.lng);
+      else setBias(e.lngLat.lat, e.lngLat.lng, true);
     });
   } else {
     $('map').textContent = 'The map library failed to load.';
@@ -218,7 +229,8 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
       return { tag: 'Census place', text: (p.kind || 'place') + (p.population ? ' \\u00b7 population ' + p.population.toLocaleString() : '') + (p.geoid ? ' \\u00b7 ' + p.geoid : '') };
     }
     if (p.source === 'census-ranges') return { tag: 'Interpolated', text: 'Estimated position on the street (TIGER address range)' };
-    return p.source === 'nad' ? { tag: 'NAD', text: 'National Address Database' } : { tag: 'OA', text: 'OpenAddresses' };
+    var away = typeof p.distance === 'number' ? ' \\u00b7 ' + p.distance.toFixed(1) + ' m away' : '';
+    return p.source === 'nad' ? { tag: 'NAD', text: 'National Address Database' + away } : { tag: 'OA', text: 'OpenAddresses' + away };
   }
 
   function setActive(i, fly) {
@@ -243,7 +255,8 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     map.flyTo({ center: f.geometry.coordinates, zoom: p.accuracy === 'place' ? zoomFor(f) : (keepZoom ? Math.max(map.getZoom(), 16) : zoomFor(f)), essential: true });
   }
 
-  function render(fc) {
+  // stay: keep the map where it is (reverse results are all next to the clicked point, which the user is already looking at)
+  function render(fc, stay) {
     clearResults();
     features = (fc.features || []).filter(function (f) { return f && f.geometry && f.geometry.coordinates; });
     var bounds = map ? new maplibregl.LngLatBounds() : null;
@@ -271,13 +284,16 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     });
     qEl.setAttribute('aria-expanded', features.length ? 'true' : 'false');
     var allPlaces = features.length > 0 && features.every(function (f) { return f.properties && f.properties.accuracy === 'place'; });
+    if (stay) return;
     if (map && features.length === 1) showFeature(features[0], false);
     else if (map && features.length) map.fitBounds(bounds, { padding: 60, maxZoom: allPlaces ? 11 : 16, duration: 600 });
   }
 
-  var timer = null, controller = null, seq = 0;
+  var timer = null, controller = null, seq = 0, queryMarker = null;
+  function clearQueryMarker() { if (queryMarker) { queryMarker.remove(); queryMarker = null; } }
   function search() {
     clearTimeout(timer);
+    clearQueryMarker();
     var q = qEl.value.trim();
     if (controller) controller.abort();
     if (q.length < 3) {
@@ -287,7 +303,27 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     }
     var params = new URLSearchParams({ q: q });
     if (bias) { params.set('lat', String(bias.lat)); params.set('lon', String(bias.lon)); }
-    var path = '/v1/geocode?' + params.toString();
+    request('/v1/geocode?' + params.toString(), 'No results. Include a house number and street, e.g. "450 lak".', false);
+  }
+
+  // Reverse lookup at a clicked point: up to 5 addresses within 150 m (the most the endpoint allows), nearest first. The ring
+  // marks the clicked point; the search box is emptied because the results no longer belong to its text.
+  function reverse(lat, lon) {
+    clearTimeout(timer);
+    lat = Math.max(-90, Math.min(90, lat)); lon = ((lon + 540) % 360) - 180;
+    qEl.value = '';
+    clearQueryMarker();
+    if (map) {
+      var el = document.createElement('div');
+      el.className = 'querymarker'; el.title = 'Reverse lookup point';
+      queryMarker = new maplibregl.Marker({ element: el }).setLngLat([lon, lat]).addTo(map);
+    }
+    if (controller) controller.abort();
+    var params = new URLSearchParams({ lat: lat.toFixed(6), lon: lon.toFixed(6), limit: '5', radius: '150' });
+    request('/v1/reverse?' + params.toString(), 'No address within 150 m of ' + fmt(lat) + ', ' + fmt(lon) + '.', true);
+  }
+
+  function request(path, emptyText, stay) {
     var mine = ++seq;
     controller = new AbortController();
     var t0 = performance.now();
@@ -311,8 +347,8 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
         setStatus('Error ' + r.res.status + ': ' + ((body && body.error) || r.text.slice(0, 200) || 'request failed'), true);
         return;
       }
-      render(body);
-      setStatus(n ? '' : 'No results. Include a house number and street, e.g. "450 lak".', false);
+      render(body, stay);
+      setStatus(n ? '' : emptyText, false);
     }).catch(function (err) {
       if (err && err.name === 'AbortError') return;
       if (mine !== seq) return;

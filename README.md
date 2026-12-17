@@ -406,7 +406,8 @@ Behavior to know about:
 - On an internal error the response is a FeatureCollection with an `error` field and status 502. CORS is limited to
   `ALLOWED_ORIGIN`.
 
-`GET /` is the playground page. `GET /health` returns `{"ok":true}`.
+`GET /` is the playground page: a search box with a map, where a map click either sets the bias point or (the other click
+mode) runs `/v1/reverse` at that point with `limit=5&radius=150`. `GET /health` returns `{"ok":true}`.
 
 ### R2 reads and the edge cache
 
