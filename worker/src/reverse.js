@@ -46,8 +46,8 @@ export function parseReverseLine(line) {
 
 /** Open the spatial blob. readRange({offset, length} | {suffix}) -> Promise<ArrayBuffer> is the only I/O (an R2 range read in the
  *  Worker, a file read in tests). Throws if the file is not a spatial blob. Like blob.js, only finished blocks are cached, never
- *  an in-flight read (a promise created by a request that has since ended never settles). */
-export async function openReverseBlob(readRange) {
+ *  an in-flight read (a promise created by a request that has since ended never settles). cacheSize 0 (tests) reads every time. */
+export async function openReverseBlob(readRange, { cacheSize = BLOCK_CACHE_SIZE } = {}) {
   // one suffix read covers the trailer and the index in front of it (407 KB gzipped), as in blob.js; a larger index costs a second read
   const tail = await readRange({ suffix: SUFFIX_BYTES });
   if (tail.byteLength < TRAILER_BYTES) throw new Error('not an address blob');
@@ -81,7 +81,7 @@ export async function openReverseBlob(readRange) {
     blob.reads++;
     const text = await gunzip(await readRange({ offset: offsets[i], length: offsets[i + 1] - offsets[i] }));
     cache.set(i, text);
-    if (cache.size > BLOCK_CACHE_SIZE) cache.delete(cache.keys().next().value);
+    if (cache.size > cacheSize) cache.delete(cache.keys().next().value);
     return text;
   }
 
