@@ -124,6 +124,8 @@ the test tool options and the Worker settings are in [docs/building.md](docs/bui
 - [docs/places.md](docs/places.md): place names, Wikidata ranking, merge rules and measurements.
 - [docs/reverse.md](docs/reverse.md): the reverse blob, Hilbert order, halo, guarantee and validation.
 - [docs/admin.md](docs/admin.md): the administrative areas blob, tiling, accuracy and limits.
+- [docs/limits.md](docs/limits.md): the per-client rate limit, the daily R2 read budget, their cost bound and the
+  recommended Cloudflare WAF rule.
 - [docs/building.md](docs/building.md): rebuild, upload and deploy recipe, Worker settings, local testing.
 - [docs/limitations.md](docs/limitations.md): the full list of known limitations.
 - [tiger/README.md](tiger/README.md): the offline TIGER point-synthesis tooling and its experiments.

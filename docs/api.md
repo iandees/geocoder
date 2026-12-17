@@ -202,6 +202,12 @@ Territories and special cases:
   and villages as the Census defines them).
 - Connecticut's counties are the Census's 2025 planning regions.
 
+## GET /v1/usage
+
+Today's (UTC) R2 read and uncached request totals and the daily R2 read budget, as `application/json`, cached for 60 s:
+`{"enabled","day","r2Reads","uncachedRequests","budget","overBudget","resetsAt"}`; `{"enabled":false,"budget":0}` when the
+budget is off. See [limits.md](limits.md).
+
 ## Response headers
 
 | header | meaning |
@@ -216,5 +222,6 @@ Territories and special cases:
 | status | when |
 | --- | --- |
 | 400 | a missing or out-of-range `lat`/`lon` (both endpoints), a bad `limit`, `radius` or `layers` (`/v1/reverse`). The body has an `error` field |
+| 429 | the client IP sent too many uncached `/v1` requests (default 60 per 10 s). Has `Retry-After` and `Cache-Control: no-store`; the body has an `error` field. See [limits.md](limits.md) |
 | 502 | an internal error on `/v1/geocode`. The body is a FeatureCollection with an `error` field |
-| 503 | `/v1/reverse` when `REVERSE_KEY` is unset or the blob is not in R2 (the rest of the Worker is not affected), or `layers=admin` alone when the admin blob is unavailable. The body has an `error` field |
+| 503 | `/v1/reverse` when `REVERSE_KEY` is unset or the blob is not in R2 (the rest of the Worker is not affected), or `layers=admin` alone when the admin blob is unavailable; and any uncached `/v1/geocode` or `/v1/reverse` request once the daily R2 read budget is used up (with `Retry-After`, at most 3600 s; cached responses keep working, see [limits.md](limits.md)). The body has an `error` field |

@@ -84,6 +84,7 @@ Settings are in `worker/wrangler.jsonc`: the R2 binding `INDEX`, and these vars:
 | --- | --- |
 | `BLOB_KEY`, `RANGES_KEY`, `PLACES_KEY`, `REVERSE_KEY`, `ADMIN_KEY` | R2 keys of the five blobs (`addresses-v1.agb`, `ranges-v1.agb`, `places-v2.agb`, `reverse-v1.agb`, `admin-v1.agb`) |
 | `ALLOWED_ORIGIN` | the CORS origin (`https://censusreporter.org`) |
+| `DAILY_R2_READ_BUDGET` | the global daily R2 read budget; `"0"` or unset disables it. The per-client rate limit is in `ratelimits`, not a var. See [limits.md](limits.md) |
 | `CENSUS_FALLBACK` | `true` enables the Census geocoder fallback |
 | `CACHE_EPOCH` | part of the edge-cache key of every R2 read. Bump it when overwriting an object in place (`model.bin` included) so the colos' edge-cached copies are not used; see [architecture.md](architecture.md#r2-reads-and-the-edge-cache) |
 
