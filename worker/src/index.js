@@ -71,7 +71,7 @@ async function getRanges(env) {
 let placesReady;
 async function getPlaces(env) {
   if (placesReady) return placesReady;
-  const b = await openBlob(r2Reader(env, env.PLACES_KEY), parsePlaceLine);
+  const b = await openBlob(r2Reader(env, env.PLACES_KEY), parsePlaceLine, { suffixBytes: 16 * 1024 }); // its index is 0.4 KB
   placesReady ??= b;
   return placesReady;
 }
