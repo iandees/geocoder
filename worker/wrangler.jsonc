@@ -3,9 +3,8 @@
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_als"],
-  // geocoder.mapki.com is the public hostname; the workers.dev one stays on for existing callers
   "routes": [{ "pattern": "geocoder.mapki.com", "custom_domain": true }],
-  "workers_dev": true,
+  "workers_dev": false,
   "r2_buckets": [
     { "binding": "INDEX", "bucket_name": "addressgeocoder-index" }
   ],
