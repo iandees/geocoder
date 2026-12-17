@@ -25,6 +25,7 @@ import { createGeocoder, censusFallback } from './geocoder.js';
 import { PLAYGROUND_HTML } from './playground.js';
 import { openReverseBlob, reverseLookup, DEFAULT_RADIUS_M, MAX_RADIUS_M, MAX_LIMIT } from './reverse.js';
 import { openAdminBlob } from './admin.js';
+import { rateLimit } from './ratelimit.js';
 
 const collection = (features, extra = {}) => ({ type: 'FeatureCollection', features, ...extra });
 const geojson = (c, body, status = 200) => c.body(JSON.stringify(body), status, { 'Content-Type': 'application/geo+json' });
@@ -150,6 +151,7 @@ v1.get(
       return b && b.source === 'auto' ? `${c.req.url}|${b.lat},${b.lon}` : c.req.url;
     },
   }),
+  rateLimit, // after cache(): only requests the response cache did not answer
   async (c) => {
     const stats = requestStats();
     if (takeStale()) resetBlobs(); // another request found an object overwritten in R2: open them again
@@ -237,6 +239,7 @@ async function lookupAdmin(env, lat, lon) {
 v1.get(
   '/reverse',
   cache({ cacheName: 'addressgeocoder-reverse-v2', cacheControl: 'public, max-age=86400' }),
+  rateLimit, // after cache(): only requests the response cache did not answer
   async (c) => {
     const lat = coord(c.req.query('lat'), 90), lon = coord(c.req.query('lon'), 180);
     if (lat === null || lon === null) return geojson(c, collection([], { error: 'lat and lon are required, as decimal degrees (lat -90..90, lon -180..180)' }), 400);
