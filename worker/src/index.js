@@ -26,7 +26,7 @@ import { PLAYGROUND_HTML } from './playground.js';
 import { openReverseBlob, reverseLookup, DEFAULT_RADIUS_M, MAX_RADIUS_M, MAX_LIMIT } from './reverse.js';
 import { openAdminBlob } from './admin.js';
 import { rateLimit } from './ratelimit.js';
-import { budgetGate } from './meter.js';
+import { budgetGate, budgetOf } from './meter.js';
 
 export { BudgetCounter } from './budget.js'; // the Durable Object class named in wrangler.jsonc
 
@@ -281,6 +281,26 @@ v1.get(
     // admin was configured and asked for but could not be read: answer with the addresses alone and do not let any cache keep it
     if (adminP && !admin) c.header('Cache-Control', 'no-store');
     return geojson(c, collection(address.features, admin ? { admin: admin.admin } : {}));
+  },
+);
+// GET /v1/usage: today's (UTC) totals reported by the budget Durable Object, and the budget. Isolates report in batches, so the
+// totals trail the real ones by up to ~10 s of traffic per isolate. Cached for 60 s (a hit never wakes the Durable Object) and
+// rate limited per client like the lookups, but never refused for the budget. No secrets.
+v1.get(
+  '/usage',
+  cache({ cacheName: 'addressgeocoder-usage-v1', cacheControl: 'public, max-age=60' }),
+  rateLimit,
+  async (c) => {
+    const budget = budgetOf(c.env);
+    if (!budget || !c.env.BUDGET) return c.json({ enabled: false, budget: 0 });
+    try {
+      const u = await c.env.BUDGET.get(c.env.BUDGET.idFromName('global')).usage();
+      return c.json({ enabled: true, day: u.day, r2Reads: u.reads, uncachedRequests: u.requests, budget: u.budget, overBudget: u.over, resetsAt: new Date(Date.parse(u.day) + 86400000).toISOString() });
+    } catch (e) {
+      console.warn('usage read failed', e instanceof Error ? e.message : e);
+      c.header('Cache-Control', 'no-store');
+      return c.json({ error: 'usage is not available' }, 503);
+    }
   },
 );
 app.route('/v1', v1);
