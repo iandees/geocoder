@@ -5,9 +5,11 @@
 //     --ranges path   TIGER ranges blob; default data/ranges.agb if that file exists. --no-ranges turns interpolation off.
 //     --places path   places blob (city / town names, for queries without a house number); default data/places.agb if that
 //                     file exists. --no-places turns place lookup off.
-//   node worker/test/local.mjs --reverse "<lat>,<lon>" [--reverse-blob path] [--radius <m>] [--limit <n>]
-//     reverse lookup against the reverse blob (default data/reverse.agb); needs no model or other blob. Prints each address and
-//     its distance in metres.
+//   node worker/test/local.mjs --reverse "<lat>,<lon>" [--reverse-blob path] [--admin-blob path] [--layers address,admin]
+//                              [--radius <m>] [--limit <n>]
+//     reverse lookup against the reverse blob (default data/reverse.agb) and the admin blob (default data/admin.agb, skipped if
+//     the file is missing); needs no model or other blob. Prints the admin label and areas, then each address and its distance
+//     in metres. --layers is as in the endpoint (default both; admin alone needs no reverse blob).
 //     --no-index      replace the address blob with an empty one, to measure the TIGER path alone on real addresses.
 //     queries.jsonl: one {"q", "lon", "lat", "bias_lat", "bias_lon"} per line; lon/lat are the expected answer, the bias
 //     fields are optional. A query is a hit when the top feature is within 0.0005 degrees of lon/lat.
@@ -19,6 +21,7 @@ import { parsePlaceLine } from '../src/places.js';
 import { loadParser } from '../src/parser.js';
 import { createGeocoder } from '../src/geocoder.js';
 import { openReverseBlob, reverseLookup, DEFAULT_RADIUS_M } from '../src/reverse.js';
+import { openAdminBlob } from '../src/admin.js';
 
 const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(name); return i >= 0 ? args.splice(i, 2)[1] : dflt; };
@@ -34,6 +37,9 @@ const blobPath = opt('--blob', 'data/addresses.agb');
 const modelPath = opt('--model', 'model/model.bin');
 const reverseArg = opt('--reverse', null);
 const reverseBlobPath = opt('--reverse-blob', 'data/reverse.agb');
+const adminBlobPath = opt('--admin-blob', 'data/admin.agb');
+const layerArg = opt('--layers', 'address,admin').split(',').map((s) => s.trim());
+if (!layerArg.every((l) => l === 'address' || l === 'admin')) { console.error('--layers is a comma-separated list of: address, admin'); process.exit(2); }
 const batchPath = opt('--batch', null);
 const outPath = opt('--out', null);
 const biasLat = opt('--lat', null);
@@ -61,13 +67,31 @@ async function fileReader(path) {
 if (reverseArg !== null) {
   const m = /^\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*$/.exec(reverseArg);
   if (!m) { console.error('--reverse takes "lat,lon"'); process.exit(2); }
-  const file = await fileReader(reverseBlobPath);
-  const rev = await openReverseBlob(file.readRange);
+  const lat = Number(m[1]), lon = Number(m[2]);
+  const radius = Number(opt('--radius', DEFAULT_RADIUS_M)), limit = Number(opt('--limit', 1));
+  const wantAddress = layerArg.includes('address'), wantAdmin = layerArg.includes('admin');
+  const file = wantAddress ? await fileReader(reverseBlobPath) : null;
+  const adminFile = wantAdmin && fs.existsSync(adminBlobPath) ? await fileReader(adminBlobPath) : null;
+  if (wantAdmin && !adminFile) console.error(`no admin blob at ${adminBlobPath}`);
+  const rev = file ? await openReverseBlob(file.readRange) : null;
+  const adm = adminFile ? await openAdminBlob(adminFile.readRange) : null;
   const s = performance.now();
-  const { features, reads } = await reverseLookup(rev, Number(m[1]), Number(m[2]), { radius: Number(opt('--radius', DEFAULT_RADIUS_M)), limit: Number(opt('--limit', 1)) });
-  console.log(`${features.length} features, ${reads} reads, ${(performance.now() - s).toFixed(1)} ms (${reverseBlobPath}: ${rev.rows} rows, ${rev.blocks} blocks, halo ${rev.haloM} m)`);
+  // the two lookups run together, as in the Worker
+  const [{ features = [], reads = 0 } = {}, admin] = await Promise.all([
+    rev ? reverseLookup(rev, lat, lon, { radius, limit }) : undefined, adm ? adm.at(lat, lon) : undefined]);
+  console.log(`${features.length} features, ${reads + (admin?.reads ?? 0)} reads, ${(performance.now() - s).toFixed(1)} ms `
+    + (rev ? `(${reverseBlobPath}: ${rev.rows} rows, ${rev.blocks} blocks, halo ${rev.haloM} m) ` : '')
+    + (adm ? `(${adminBlobPath}: ${adm.blocks} blocks, ${adm.vintage}, simplified ${adm.toleranceDeg} deg)` : ''));
+  if (admin) {
+    const a = admin.admin;
+    console.log('  admin:', a.label ?? '(no administrative area)');
+    for (const k of ['state', 'county', 'place', 'county_subdivision']) {
+      if (a[k]) console.log(`    ${k}: ${a[k].name}${a[k].abbr ? ` (${a[k].abbr})` : ''}${a[k].kind ? ` [${a[k].kind}]` : ''} ${a[k].geoid}${a[k].functioning === false ? ' (statistical)' : ''}`);
+    }
+  }
   for (const f of features) console.log(' ', f.properties.label, f.geometry.coordinates.join(','), `${f.properties.source}/${f.properties.accuracy}`, `${f.properties.distance} m`);
-  await file.close();
+  await file?.close();
+  await adminFile?.close();
   process.exit(0);
 }
 
