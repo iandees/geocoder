@@ -16,6 +16,7 @@ import { openBlob } from './blob.js';
 import { parseRangeLine } from './ranges.js';
 import { parsePlaceLine } from './places.js';
 import { loadParser } from './parser.js';
+import { r2Reader, readModel, newRequestStats, requestStats, withRequest, takeStale } from './edgecache.js';
 import { createGeocoder, censusFallback } from './geocoder.js';
 import { PLAYGROUND_HTML } from './playground.js';
 
@@ -47,18 +48,7 @@ function getBias(c) {
   return null;
 }
 
-// Time spent waiting on R2 and the number of reads, per isolate; a request reports the difference in Server-Timing.
-// (Concurrent requests in one isolate share the counters, so a busy isolate over-reports; good enough to see where time goes.)
-const r2 = { ms: 0, n: 0 };
-async function r2Get(env, key, options) {
-  const t = Date.now();
-  try {
-    const obj = await env.INDEX.get(key, options);
-    if (!obj) throw new Error(`${key} missing from R2`);
-    return await obj.arrayBuffer();
-  } finally { r2.ms += Date.now() - t; r2.n++; }
-}
-const r2Reader = (env, key) => (range) => r2Get(env, key, { range });
+// R2 reads, with the colo's cache in front, are in edgecache.js; it counts time and reads per request.
 
 // The TIGER ranges blob, opened on the first request that has no exact match in the address index (see geocoder.js), so
 // requests the address index answers never read it. Same R2 binding; off unless RANGES_KEY is set. A failed open is retried
@@ -92,7 +82,7 @@ async function getGeocoder(env) {
   if (geocoderReady) return geocoderReady;
   const [blob, parser] = await Promise.all([
     openBlob(r2Reader(env, env.BLOB_KEY)),
-    r2Get(env, 'model.bin').then((m) => loadParser(wasmModule, new Uint8Array(m))),
+    readModel(env, 'model.bin').then((m) => loadParser(wasmModule, new Uint8Array(m))),
   ]);
   geocoderReady ??= createGeocoder({ blob, ranges: env.RANGES_KEY ? () => getRanges(env) : null,
     places: env.PLACES_KEY ? () => getPlaces(env) : null, parser, fallback: env.CENSUS_FALLBACK === 'true' ? censusFallback : null });
@@ -109,6 +99,8 @@ app.get('/', (c) => c.html(PLAYGROUND_HTML, 200, { 'Cache-Control': 'public, max
 app.get('/health', (c) => c.json({ ok: true }));
 
 const v1 = new Hono();
+// per-request R2 counters and execution context for edgecache.js (the blobs are shared by requests, the counters are not)
+v1.use('*', (c, next) => withRequest(newRequestStats(c.executionCtx), next));
 v1.get(
   '/geocode',
   // an explicit lat/lon is already in the URL; the automatic (Cloudflare) bias is not, so it goes in the cache key
@@ -121,17 +113,19 @@ v1.get(
     },
   }),
   async (c) => {
+    const stats = requestStats();
+    if (takeStale()) geocoderReady = rangesReady = placesReady = undefined; // an object was overwritten in R2: open them again
     const bias = getBias(c);
     if (bias && bias.error) return geojson(c, collection([], { error: bias.error }), 400);
     const q = (c.req.query('q') || '').trim().slice(0, 200);
     if (q.length < 3) return geojson(c, collection([]));
-    const t0 = Date.now(), ms0 = r2.ms, n0 = r2.n, cold = !geocoderReady;
+    const t0 = Date.now(), cold = !geocoderReady;
     const geocode = await getGeocoder(c.env);
     const t1 = Date.now();
-    const { features, reads } = await geocode(q, bias);
+    const { features } = await geocode(q, bias);
     // init: loading the model and index in a new isolate. r2: time waiting on R2 (desc = number of reads, including init's).
-    c.header('Server-Timing', `geocode;dur=${Date.now() - t0}, init;dur=${cold ? t1 - t0 : 0}, r2;dur=${r2.ms - ms0};desc="${r2.n - n0} reads"`);
-    c.header('X-Range-Reads', String(reads));
+    c.header('Server-Timing', `geocode;dur=${Date.now() - t0}, init;dur=${cold ? t1 - t0 : 0}, r2;dur=${stats.r2ms};desc="${stats.r2n} reads"`);
+    c.header('X-Range-Reads', String(stats.blockReads));
     if (bias) c.header('X-Bias', `${bias.lat},${bias.lon};source=${bias.source}`);
     return geojson(c, collection(features));
   },

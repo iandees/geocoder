@@ -2,6 +2,7 @@
   "name": "addressgeocoder",
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_als"],
   "r2_buckets": [
     { "binding": "INDEX", "bucket_name": "addressgeocoder-index" }
   ],
