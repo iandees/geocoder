@@ -82,8 +82,10 @@ Reverse results also carry `distance` in metres, and the response has a top-leve
 
 ## Data sources
 
-- OpenAddresses, the global processed parquet collection.
-- The USDOT National Address Database (NAD).
+- [OpenAddresses](https://openaddresses.io/), the global processed parquet collection. Each source has its own
+  licence; see the [OpenAddresses attribution page](https://openaddresses.io/attribution/).
+- The USDOT National Address Database (NAD); see the
+  [NAD disclaimer](https://www.transportation.gov/mission/open/gis/national-address-database/national-address-database-nad-disclaimer).
 - US Census Bureau TIGER/Line `ADDRFEAT` address ranges, the Gazetteer, ACS 2024 5-year population (table B01003)
   and the 2025 cartographic boundary files. The Census data is public domain.
 - Wikidata (CC0), for sitelink counts that rank place names.
