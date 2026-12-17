@@ -4,10 +4,11 @@ A "cloud native" geocoder for US street addresses (and, without a house number, 
 server: the whole address set is one static file in Cloudflare R2, and a small Cloudflare Worker answers each request with one
 R2 range read. It was built to replace Mapbox geocoding for censusreporter.org.
 
-Deployed at https://addressgeocoder.93b6cf.workers.dev (open it in a browser for a playground with a map).
+Deployed at https://geocoder.mapki.com (open it in a browser for a playground with a map). The same Worker also answers at
+https://addressgeocoder.93b6cf.workers.dev.
 
 ```sh
-curl 'https://addressgeocoder.93b6cf.workers.dev/v1/geocode?q=300+Washington+Ave+N+Minneapolis+MN'
+curl 'https://geocoder.mapki.com/v1/geocode?q=300+Washington+Ave+N+Minneapolis+MN'
 ```
 
 ```json
@@ -354,7 +355,7 @@ or `radius`, is a 400 with an `error` field. If `REVERSE_KEY` is unset or the bl
 if the isolate already had it), CORS as for `/v1/geocode`; responses are cached for a day.
 
 ```sh
-curl 'https://addressgeocoder.93b6cf.workers.dev/v1/reverse?lat=44.9817&lon=-93.27&limit=2'
+curl 'https://geocoder.mapki.com/v1/reverse?lat=44.9817&lon=-93.27&limit=2'
 ```
 
 `GET /v1/geocode?q=<text>[&lat=<deg>&lon=<deg>]`
