@@ -12,7 +12,10 @@ Sources (US Census Bureau, public domain), downloaded once into --raw and reused
       <places-raw>/cb2025, where places/build_places.py keeps them.
   https://www2.census.gov/geo/docs/maps-data/data/gazetteer/2026_Gazetteer/2026_Gaz_cousubs_national.zip
       only for FUNCSTAT: A is a county subdivision that is a functioning government (towns and townships of New England, NY, NJ,
-      PA and the Midwest); the rest (F, N, S, ...) are statistical (CCDs, unorganized territories, ...), kept but flagged.
+      PA and the Midwest); the rest (C, F, N, S, ...) are flagged not functioning and kept: CCDs and other statistical areas, the
+      "city" subdivision of a state where a city is also a place (F), a town consolidated with a city (C). A subdivision missing from
+      the Gazetteer (the 2025 boundary vintage has some it lacks) is functioning when it is a township, town, village, borough or
+      plantation of a state.
 A download is data, never code: it is read with pyshp and the standard zipfile module only.
 
 Names are the display names of the places blob: places/build_places.py clean_place() ("Minneapolis city" -> "Minneapolis", kind
@@ -92,7 +95,7 @@ def read_layer(path):
         yield dict(zip(fields, rec)), shape(shp.__geo_interface__)
 
 
-def cousub_name_kind(name, namelsad, lsad):
+def cousub_name_kind(name, namelsad, lsad, state=''):
     """(display name, kind) of a county subdivision: township / town / plantation like the places blob, a city / village /
     borough like a place, else the Census name with its LSAD as the kind ("CCD" -> "ccd", "unorganized territory", ...)."""
     c = bp.clean_subdivision(namelsad)
@@ -100,7 +103,7 @@ def cousub_name_kind(name, namelsad, lsad):
         return c
     m = bp.PLACE_RE.match(namelsad.strip())
     if m and lsad != '22':
-        return bp.clean_place(namelsad, lsad)
+        return bp.clean_place(namelsad, lsad, state)
     rest = namelsad[len(name):].strip().lower() if namelsad.startswith(name) else ''
     return name, rest or None
 
@@ -123,14 +126,21 @@ def load(args):
         if not c:
             c, kinds_fallback = (r['NAME'], 'city'), kinds_fallback + 1
         areas.append(dict(layer=PLACE_LAYER, name=c[0], kind=c[1], geoid=r['GEOID'], functioning=False, geom=g))
-    n_nogaz = 0
+    n_nogaz = n_guess = 0
     for r, g in read_layer(locate('cousub', args.raw, args.places_raw)):
-        c = cousub_name_kind(r['NAME'], r['NAMELSAD'], r['LSAD']) or (r['NAME'], None)
+        c = cousub_name_kind(r['NAME'], r['NAMELSAD'], r['LSAD'], r['STUSPS']) or (r['NAME'], None)
         f = funcstat.get(r['GEOID'])
-        n_nogaz += f is None
-        areas.append(dict(layer=COUSUB_LAYER, name=c[0], kind=c[1], geoid=r['GEOID'], functioning=f == 'A', geom=g))
+        if f is None:
+            # The 2025 boundary vintage has subdivisions the 2026 Gazetteer lacks (110 Arkansas townships, Guam, the Virgin Islands,
+            # American Samoa, ...): a township, town, village, borough or plantation of a state is taken as functioning, the rest not
+            n_nogaz += 1
+            functioning = r['STATEFP'] <= '56' and c[1] in ('township', 'town', 'village', 'borough', 'plantation')
+            n_guess += functioning
+        else:
+            functioning = f == 'A'
+        areas.append(dict(layer=COUSUB_LAYER, name=c[0], kind=c[1], geoid=r['GEOID'], functioning=functioning, geom=g))
     print(f'loaded {len(areas)} areas ' + ', '.join(f'{sum(a["layer"] == i for a in areas)} {n}' for i, n in enumerate(LAYERS))
-          + f'; {kinds_fallback} place names not cleaned; {n_nogaz} county subdivisions not in the 2026 Gazetteer (statistical)', flush=True)
+          + f'; {kinds_fallback} place names not cleaned; {n_nogaz} county subdivisions not in the 2026 Gazetteer ({n_guess} taken as functioning by their kind)', flush=True)
     return areas, states
 
 
