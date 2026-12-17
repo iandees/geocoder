@@ -17,7 +17,7 @@ curl 'https://addressgeocoder.93b6cf.workers.dev/v1/geocode?q=300+Washington+Ave
     "housenumber":"300","street":"Washington Ave N","city":"Minneapolis","state":"MN","postcode":"55401"}}]}
 ```
 
-That response also carried the headers `Server-Timing: geocode;dur=606` and `X-Range-Reads: 1`.
+That response also carried the headers `Server-Timing: geocode;dur=606, ...` (see "R2 reads and the edge cache") and `X-Range-Reads: 1`.
 
 ## How it works
 
@@ -42,7 +42,8 @@ index.
 At request time the Worker (`worker/`) loads the block index once per isolate, parses the query with the
 openaddresses/extracter address parser (compiled to WebAssembly; its `model.bin` is read from R2), builds the same key,
 binary-searches the in-memory index for the one block that can hold it, fetches that block with one R2 range read, and
-scans it. Decoded blocks are cached in memory per isolate, and responses are cached for a day.
+scans it. Decoded blocks are cached in memory per isolate, the compressed bytes of every R2 read are cached in the colo's
+Cache API (see "R2 reads and the edge cache"), and responses are cached for a day.
 
 There is one normalizer, `worker/src/normalize.js`. The Worker uses it per request and the build uses it through
 `national/normalize_cli.mjs`, so keys written at build time match keys computed at query time.
@@ -343,13 +344,53 @@ Behavior to know about:
   number and is not a partial street, and needs a state, ZIP, city or bias point (see above).
 - The optional Census fallback (`CENSUS_FALLBACK=true`) is tried only when neither the index nor TIGER has a match for a
   query that has a house number and is not a partial street.
-- Response headers: `Server-Timing: geocode;dur=<ms>`, `X-Range-Reads: <n>`, the number of R2 range reads this
-  request made, and, when a bias was used, `X-Bias: <lat>,<lon>;source=query` (from the URL) or `;source=auto`
+- Response headers: `Server-Timing: geocode;dur=<ms>, init;dur=<ms>, r2;dur=<ms>;desc="<n> reads", edge;dur=<ms>;desc="<n> hits"`
+  (`r2`: time waiting on R2 and the number of R2 reads, opens and the model included; `edge`: time in Cache API lookups and
+  the number of reads they answered without R2), `X-Range-Reads: <n>`, the number of block reads that really went to R2 (not
+  opens, the model or edge hits), and, when a bias was used, `X-Bias: <lat>,<lon>;source=query` (from the URL) or `;source=auto`
   (Cloudflare location; the rounded values used for ranking).
 - On an internal error the response is a FeatureCollection with an `error` field and status 502. CORS is limited to
   `ALLOWED_ORIGIN`.
 
 `GET /` is the playground page. `GET /health` returns `{"ok":true}`.
+
+### R2 reads and the edge cache
+
+An R2 range read costs 200-400 ms; the Worker's own CPU is a few ms. So every R2 read goes through the colo's Cache API first
+(`worker/src/edgecache.js`), and a blob is opened with one read instead of two.
+
+- Opening a blob is one suffix read of the last 512 KiB (16 KiB for places), which holds the 16-byte trailer and the whole
+  gzipped index in front of it. Index sizes today: addresses 467,487 bytes, ranges 230,154, places 404; 512 KiB covers the
+  largest with about 12% to spare, and a bigger index only costs a second read.
+- Data blocks are cached for a year under a synthetic URL `https://r2-cache.invalid/<CACHE_EPOCH>/<r2 key>/<etag>/<offset>-<length>`,
+  as the compressed bytes R2 stores (`application/octet-stream`, no Content-Encoding, explicit `Cache-Control`). The etag
+  comes from the open's suffix read, so it costs nothing extra, and every later read of that blob uses it: an object overwritten
+  in place has a new etag and so new keys, and the old entries are never asked for again. Block reads to R2 also send
+  `onlyIf: {etagMatches}`; if the object changed since this isolate opened it, the request reopens the blob once and goes on.
+- The open (trailer and index, which is where the etag comes from) and `model.bin` have no etag in their key, so they are cached
+  for 5 minutes only. An object overwritten in place is therefore picked up within 5 minutes (sooner in an isolate that reads a
+  block, see above), at the cost of one R2 read of each per colo per 5 minutes. To force it at once, bump `CACHE_EPOCH` in
+  `worker/wrangler.jsonc` and deploy: bump it when overwriting an object in place, or any object whose key you keep. A new key
+  (`places-v3.agb`) needs nothing.
+- The Cache API is per colo and best effort. Any failure (no cache, a failed match or put, a short body) is a miss and the read
+  goes to R2; puts run in `ctx.waitUntil` after the response.
+- Only finished values are kept at module level (opened blobs, decoded blocks), never a pending promise; the per-request
+  counters and `waitUntil` context travel in `AsyncLocalStorage` (flag `nodejs_als`), because opened blobs outlive the request
+  that opened them.
+- A new isolate opens, in parallel with the model and the address index, the one other index the query probably needs
+  (places for a query without a digit, else ranges) and, after the response, the other one.
+
+Expected R2 reads for one request (excluding the response cache; "cold colo" = the Cache API has none of it):
+
+| scenario | before | after, cold colo | after, warm colo |
+| --- | --- | --- | --- |
+| address-index hit, new isolate | 4 (trailer, index, model, block) | 4 (suffix, model, block, and the ranges suffix opened in parallel; the places suffix follows after the response) | 0 |
+| address-index hit, warm isolate, new block | 1 | 1 | 0 |
+| address-index hit, block cached in the isolate | 0 | 0 | 0 |
+| interpolated, new isolate | 7 | 5 (address suffix, ranges suffix, model, address block, ranges block) | 0 |
+| interpolated, warm isolate | 2 | 2 | 0 |
+| place name, new isolate | 6-7 | 4-5 (address suffix, places suffix, model, place block(s)) | 0 |
+| place name, warm isolate | 1-2 | 1-2 | 0 |
 
 ## Rebuilding and deploying
 
@@ -400,7 +441,8 @@ Run everything from the repo root. Python is run as `uv run --no-project --with 
    ```
 
 Worker settings are in `worker/wrangler.jsonc`: the R2 binding `INDEX`, and the vars `BLOB_KEY`, `RANGES_KEY`, `PLACES_KEY`,
-`ALLOWED_ORIGIN` and `CENSUS_FALLBACK`. To publish a new blob without downtime, upload it under a new key and change `BLOB_KEY`
+`ALLOWED_ORIGIN`, `CENSUS_FALLBACK` and `CACHE_EPOCH` (bump it when overwriting an object in place, `model.bin` included, so the
+colos' edge-cached copies are not used; see "R2 reads and the edge cache"). To publish a new blob without downtime, upload it under a new key and change `BLOB_KEY`
 (or `RANGES_KEY`, `PLACES_KEY`). The response cache name (`addressgeocoder-geojson-v14` in `index.js`) is bumped when response
 shapes change, so a deploy does not serve day-old cached answers.
 
