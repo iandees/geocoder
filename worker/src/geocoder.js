@@ -104,7 +104,7 @@ export function parseQuery(parser, q) {
 
 const point = (lon, lat) => ({ type: 'Point', coordinates: [lon, lat] });
 
-function feature(r) {
+export function feature(r) {
   const d = formatParts(r); // display form: "350 5th Ave, New York, NY 10118"
   return {
     type: 'Feature',

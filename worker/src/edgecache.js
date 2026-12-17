@@ -39,6 +39,7 @@ const current = () => als.getStore() ?? null;
 export const requestStats = () => als.getStore() ?? newRequestStats(null);
 
 export class StaleBlobError extends Error {}
+export class MissingObjectError extends Error {}
 
 // R2 keys whose next open (or model read) must skip the cache: set when a block read finds the object changed. Strings only.
 const refresh = new Set();
@@ -84,7 +85,7 @@ async function r2Read(env, key, options, kind) {
   const s = current(), t = Date.now();
   try {
     const obj = await env.INDEX.get(key, options);
-    if (!obj) throw new Error(`${key} missing from R2`);
+    if (!obj) throw new MissingObjectError(`${key} missing from R2`);
     if (!obj.body) return null; // the precondition failed: R2 returns the object's metadata only
     return { buf: await obj.arrayBuffer(), etag: obj.etag };
   } finally { if (s) { s.r2ms += Date.now() - t; s.r2n++; if (kind === 'block') s.blockReads++; } }

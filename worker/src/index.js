@@ -8,6 +8,8 @@
 // A bias point (?lat=&lon=, or Cloudflare's approximate location for US visitors) only ranks results, nearest first, after
 // the ZIP / city / state the query names; a query that names those is filtered by them, and the bias never excludes anything.
 // The point actually used is reported in the X-Bias header.
+//   GET /v1/reverse?lat=<deg>&lon=<deg>[&limit=1..10][&radius=<metres, default 100, max 150>]  ->  the nearest address points
+//   (reverse.js), same properties as an address result plus distance (metres); 400 for bad input, 503 if the reverse blob is missing.
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { cache } from 'hono/cache';
@@ -16,9 +18,10 @@ import { openBlob } from './blob.js';
 import { parseRangeLine } from './ranges.js';
 import { parsePlaceLine } from './places.js';
 import { loadParser } from './parser.js';
-import { r2Reader, readModel, newRequestStats, requestStats, withRequest, takeStale, StaleBlobError } from './edgecache.js';
+import { r2Reader, readModel, newRequestStats, requestStats, withRequest, takeStale, StaleBlobError, MissingObjectError } from './edgecache.js';
 import { createGeocoder, censusFallback } from './geocoder.js';
 import { PLAYGROUND_HTML } from './playground.js';
+import { openReverseBlob, reverseLookup, DEFAULT_RADIUS_M, MAX_RADIUS_M, MAX_LIMIT } from './reverse.js';
 
 const collection = (features, extra = {}) => ({ type: 'FeatureCollection', features, ...extra });
 const geojson = (c, body, status = 200) => c.body(JSON.stringify(body), status, { 'Content-Type': 'application/geo+json' });
@@ -76,6 +79,17 @@ async function getPlaces(env) {
   return placesReady;
 }
 
+// The reverse-geocoding blob (reverse.js), opened on the first /v1/reverse request. Off unless REVERSE_KEY is set. Same rule as
+// above: a finished object only, never a pending promise at module level; a failed open (including a missing object) is retried
+// on the next request and affects nothing else.
+let reverseReady;
+async function getReverse(env) {
+  if (reverseReady) return reverseReady;
+  const b = await openReverseBlob(r2Reader(env, env.REVERSE_KEY));
+  reverseReady ??= b;
+  return reverseReady;
+}
+
 // Built once per isolate (finished object only, see above); a failed build is retried on the next request.
 let geocoderReady;
 async function getGeocoder(env) {
@@ -89,7 +103,7 @@ async function getGeocoder(env) {
   return geocoderReady;
 }
 
-const resetBlobs = () => { geocoderReady = rangesReady = placesReady = undefined; };
+const resetBlobs = () => { geocoderReady = rangesReady = placesReady = reverseReady = undefined; };
 
 // Opens the places index for a query without digits (a place name), else the ranges index, or with `other` the one the query
 // probably does not need. Best effort: null when that blob is off or open already, and a failure is swallowed (the request that
@@ -152,6 +166,53 @@ v1.get(
     c.header('X-Range-Reads', String(stats.blockReads));
     if (bias) c.header('X-Bias', `${bias.lat},${bias.lon};source=${bias.source}`);
     if (cold) c.executionCtx.waitUntil(Promise.all([early, openIndex(c.env, q, true)]));
+    return geojson(c, collection(features));
+  },
+);
+
+// GET /v1/reverse?lat=&lon=[&limit=1..10][&radius=metres]: the nearest address point(s), see reverse.js. The blob holds a copy of
+// every address within 150 m of each block, so radius is capped at 150 and the answer within it is exact.
+const unavailable = (c, error) => geojson(c, collection([], { error }), 503);
+// A positive number within [min, max] from a query parameter, the default when absent, or null when invalid.
+function num(value, dflt, min, max, integer = false) {
+  if (value === undefined) return dflt;
+  const n = value.trim() === '' ? NaN : Number(value);
+  return Number.isFinite(n) && n >= min && n <= max && (!integer || Number.isInteger(n)) ? n : null;
+}
+v1.get(
+  '/reverse',
+  cache({ cacheName: 'addressgeocoder-reverse-v1', cacheControl: 'public, max-age=86400' }),
+  async (c) => {
+    const lat = coord(c.req.query('lat'), 90), lon = coord(c.req.query('lon'), 180);
+    if (lat === null || lon === null) return geojson(c, collection([], { error: 'lat and lon are required, as decimal degrees (lat -90..90, lon -180..180)' }), 400);
+    const limit = num(c.req.query('limit'), 1, 1, MAX_LIMIT, true);
+    if (limit === null) return geojson(c, collection([], { error: `limit must be an integer from 1 to ${MAX_LIMIT}` }), 400);
+    const radius = num(c.req.query('radius'), DEFAULT_RADIUS_M, 0.1, MAX_RADIUS_M);
+    if (radius === null) return geojson(c, collection([], { error: `radius must be a number of metres from 0.1 to ${MAX_RADIUS_M}` }), 400);
+    if (!c.env.REVERSE_KEY) return unavailable(c, 'reverse geocoding is not configured');
+    const stats = requestStats();
+    if (takeStale()) resetBlobs(); // another request found an object overwritten in R2: open them again
+    const t0 = Date.now(), cold = !reverseReady;
+    let blob;
+    try {
+      blob = await getReverse(c.env);
+    } catch (err) {
+      if (err instanceof MissingObjectError) return unavailable(c, 'reverse geocoding is not available: the reverse blob is not in R2');
+      throw err;
+    }
+    const t1 = Date.now();
+    let features;
+    try {
+      ({ features } = await reverseLookup(blob, lat, lon, { radius, limit }));
+    } catch (e) {
+      if (!(e instanceof StaleBlobError)) throw e;
+      takeStale();
+      resetBlobs(); // the object was overwritten in R2 after this isolate opened it: open it again, once
+      ({ features } = await reverseLookup(await getReverse(c.env), lat, lon, { radius, limit }));
+    }
+    c.header('Server-Timing', `reverse;dur=${Date.now() - t0}, init;dur=${cold ? t1 - t0 : 0}, r2;dur=${stats.r2ms};desc="${stats.r2n} reads", `
+      + `edge;dur=${stats.edgems};desc="${stats.edgeHits} hits"`);
+    c.header('X-Range-Reads', String(stats.blockReads));
     return geojson(c, collection(features));
   },
 );

@@ -12,6 +12,7 @@
     "CENSUS_FALLBACK": "true",
     "BLOB_KEY": "addresses-v1.agb",
     "RANGES_KEY": "ranges-v1.agb",
-    "PLACES_KEY": "places-v2.agb"
+    "PLACES_KEY": "places-v2.agb",
+    "REVERSE_KEY": "reverse-v1.agb"
   }
 }
