@@ -301,7 +301,61 @@ uv run --with=awscli aws s3 cp data/places.agb s3://<bucket>/places-v2.agb --end
 The key must match `PLACES_KEY` in `worker/wrangler.jsonc`; leave it unset to turn place lookup off. The blob is opened on the
 first request without a house number; `X-Range-Reads` counts its block reads too.
 
+### Reverse geocoding (fourth blob)
+
+`GET /v1/reverse` returns the address nearest to a point from `data/reverse.agb` (2.56 GB, 143,587,846 addresses, 39,357 blocks,
+407 KB gzipped index), built by `reverse/build_reverse_blob.py` from the same per-state parquet files as the forward blob, in one
+pass for the whole US. It is the AGB1 container again, but ordered by space instead of by address key:
+
+- Every row has a 48-bit Hilbert key of its (lon, lat) on a 2^24 x 2^24 grid over lon [-180, 180), lat [-90, 90) (cells of about
+  2 m x 1 m), written as 12 hex digits. Rows are sorted by that key and cut into blocks of about 256 KB (before compression), never
+  inside one key. The index `keys` are the first hkey of each block, so the block for a point is found by a binary search of the
+  index on the point's own hkey. `reverse/hilbert.py` (build) and `hilbertKey()` in `worker/src/reverse.js` (query) compute the same key.
+- A row is `hkey \t housenumber \t street \t city \t state \t zip \t lon \t lat \t src` (`src` 0 = OpenAddresses, 1 = NAD), with the
+  house number always present in the forward blob's form (prefix + number + suffix, lowercase). There are no units: the forward
+  blob has none either.
+- Halo: each block also holds a copy of every address within R = 150 m of the block's region (the keys from its first key up to
+  the next block's first key). Because of that, the one block whose region holds the query point contains every address within
+  150 m of it, and one range read is always enough. The copies are 37,976,202 rows (26.4% on top of the 143.6 million; 13.06 GB raw
+  including them). The blob is smaller than the forward one (2.56 GB against 3.84 GB), probably because the rows of a block are spatial
+  neighbours (same street, city and ZIP) and the key text is shorter. `reverse/halo.py` explains the construction: the query's 2R box touches at most a few Hilbert cells, and every block overlapping one of them gets the copy.
+- The container is unchanged (gzipped blocks, gzipped JSON index, 16-byte trailer, magic `AGB1`); the index JSON has an extra
+  member `"spatial": {"curve": "hilbert", "bits": 24, "halo_m": 150}`. `worker/src/reverse.js` refuses a blob without it (so pointing
+  `REVERSE_KEY` at the forward blob fails loudly); `worker/src/blob.js` ignores it. `national/agb.py` only gained `write_index()`, used by both builders.
+
+Within the block the Worker scans every row (about 4,500 own rows plus halo rows; at most 9,857 in Philadelphia), measures the
+distance to each with a flat-earth approximation (error far below a millimetre at 150 m), drops identical rows (halo copies, and
+the same address at the same point), and returns the nearest `limit` that are within `radius`.
+
+The guarantee: for a query point, every address within 150 m of it is in the block read, so the nearest address is exact whenever
+it is within 150 m. Beyond 150 m the block may or may not contain the true nearest address, so the Worker never returns anything
+farther than 150 m: the answer is an empty FeatureCollection. (`radius` cannot be raised above 150; a larger radius needs a larger `--halo-m` and a rebuild.) The grid does not
+wrap at the antimeridian, so a query at lon just below +180 does not see addresses just above -180; that only matters in the far
+Aleutians and was not tested.
+
+Validation (`reverse/validate_reverse.mjs`, 24,000 points: 12,000 jittered addresses, 4,800 block edges, 3,600 rural points and
+3,600 points in empty areas, against an exact KD-tree search over all 143.6 million addresses): 1.000 range reads per query, and
+the nearest address, and the nearest three, are right for 18,436 of 18,436 queries whose nearest address is within 150 m (100%).
+All 5,561 queries with nothing within 150 m returned an empty result. 1.9 ms of CPU per query in Node (including the gunzip and
+the file read; the largest blocks, which are 121 KB gzipped / 608 KB raw, are in Philadelphia). Rebuild it with the command in
+"Rebuilding and deploying", step 9 (it took 15.5 minutes with 23.1 GB peak RAM on a machine that was also swapping; the prototype run took 9.3 minutes).
+
 ## API
+
+`GET /v1/reverse?lat=<deg>&lon=<deg>[&limit=<1..10>][&radius=<metres>]`
+
+The nearest address points to a coordinate. Returns `application/geo+json`: a FeatureCollection of Point features, nearest first,
+empty if nothing is within `radius`. `limit` defaults to 1 (max 10). `radius` is in metres, default 100, max 150 (see the guarantee
+above). Each feature has the same properties as an address result of `/v1/geocode` (`label`, `source` `oa` or `nad`,
+`accuracy: "point"`, `housenumber`, `street`, `city`, `state`, `postcode`, built by the same code) plus `distance`, the distance in
+metres from the query point rounded to 0.1. A missing or out-of-range `lat`/`lon` (lat -90..90, lon -180..180), or a bad `limit`
+or `radius`, is a 400 with an `error` field. If `REVERSE_KEY` is unset or the blob is not in R2 the response is a 503 with an
+`error` field, and the rest of the Worker is not affected. Headers: `Server-Timing`, `X-Range-Reads` (1 for an uncached block, 0
+if the isolate already had it), CORS as for `/v1/geocode`; responses are cached for a day.
+
+```sh
+curl 'https://addressgeocoder.93b6cf.workers.dev/v1/reverse?lat=44.9817&lon=-93.27&limit=2'
+```
 
 `GET /v1/geocode?q=<text>[&lat=<deg>&lon=<deg>]`
 
@@ -435,15 +489,26 @@ Run everything from the repo root. Python is run as `uv run --no-project --with 
    serve: GA 13143, ID 16053, IN 18061, 18079 and 18143, KS 20203, MI 26001 and PR 72151. See `tiger/README.md`.
 8. Build and upload the places blob (optional; see "Place names"): `places/build_places.py`, then copy `data/places.agb` to R2 as
    `places-v2.agb` as in step 6 (a blob whose row format changed gets a new key, so the running Worker keeps working).
-9. Deploy the Worker:
+9. Build and upload the reverse blob (optional; see "Reverse geocoding"; without it `/v1/reverse` answers 503). It reads the same
+   `data/national_index_v2` as step 5, builds one blob for the whole US, needs about 23 GB of RAM and takes 10-15 minutes
+   (2.56 GB output; `--states MN,WY` makes a small test blob; a `.stats.json` with the largest blocks is written next to it):
+   ```sh
+   uv run --no-project --with duckdb --with numpy --with pyarrow python -I reverse/build_reverse_blob.py --index data/national_index_v2 --out data/reverse.agb
+   uv run --with=awscli aws s3 cp data/reverse.agb s3://<bucket>/reverse-v1.agb --endpoint-url https://<account id>.r2.cloudflarestorage.com
+   ```
+   Check a build before uploading it (about 15 GB of RAM for the exact search; prints the table quoted above):
+   ```sh
+   node reverse/validate_reverse.mjs --blob data/reverse.agb
+   ```
+10. Deploy the Worker:
    ```sh
    cd worker && wrangler deploy
    ```
 
 Worker settings are in `worker/wrangler.jsonc`: the R2 binding `INDEX`, and the vars `BLOB_KEY`, `RANGES_KEY`, `PLACES_KEY`,
-`ALLOWED_ORIGIN`, `CENSUS_FALLBACK` and `CACHE_EPOCH` (bump it when overwriting an object in place, `model.bin` included, so the
+`REVERSE_KEY`, `ALLOWED_ORIGIN`, `CENSUS_FALLBACK` and `CACHE_EPOCH` (bump it when overwriting an object in place, `model.bin` included, so the
 colos' edge-cached copies are not used; see "R2 reads and the edge cache"). To publish a new blob without downtime, upload it under a new key and change `BLOB_KEY`
-(or `RANGES_KEY`, `PLACES_KEY`). The response cache name (`addressgeocoder-geojson-v14` in `index.js`) is bumped when response
+(or `RANGES_KEY`, `PLACES_KEY`, `REVERSE_KEY`). The response cache name (`addressgeocoder-geojson-v14` in `index.js`) is bumped when response
 shapes change, so a deploy does not serve day-old cached answers.
 
 Local testing runs the geocoder against local blobs and a local `model.bin`, without the Worker runtime:
@@ -452,7 +517,10 @@ Local testing runs the geocoder against local blobs and a local `model.bin`, wit
 node worker/test/local.mjs "123 main st" [--lat 44.98 --lon -93.27] [--blob data/addresses.agb] [--model <path to model.bin>]
                            [--ranges data/ranges.agb | --no-ranges] [--places data/places.agb | --no-places] [--no-index]
 node worker/test/local.mjs --batch queries.jsonl [--out results.jsonl]
+node worker/test/local.mjs --reverse "44.9817,-93.27" [--reverse-blob data/reverse.agb] [--radius 100] [--limit 3]
 ```
+
+`--reverse` needs only the reverse blob (no model, no other blob) and prints each address with its distance.
 
 `data/ranges.agb` and `data/places.agb` are used by default when they exist (a place result also prints its kind, geoid and
 population). `--no-index` replaces the address blob with an empty one, so the TIGER
@@ -467,6 +535,8 @@ optional) and reports the hit rate (top result within 0.0005 degrees), empty res
   reader), `ranges.js` (ranges blob line format, polyline decoding, interpolation), `normalize.js` (the shared normalizer), `display.js` (label and field formatting), `parser.js` with `addressparser.wasm` and `addressparser.mjs` (the
   address parser), `states.js`, `playground.js` (the page at `/`).
 - `national/`: `build_national.py`, `build_blob.py`, `normalize_cli.mjs`.
+- `reverse/`: `build_reverse_blob.py` (with `hilbert.py` and `halo.py`) builds the reverse blob; `validate_reverse.mjs` with
+  `make_validation_queries.py` checks it against exact ground truth. The Worker reads it with `worker/src/reverse.js`.
 - `places/`: `build_places.py`, which builds the places blob from the Census Gazetteer and ACS (the Worker reads it with
   `worker/src/places.js`).
 - `nad/` and `extract_us.sql`: source extraction.
