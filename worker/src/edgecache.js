@@ -19,6 +19,7 @@
 // in this file keeps a promise at module level, and a read is never shared between requests. The per-request state (ctx and
 // counters) travels in AsyncLocalStorage, because blob readers are built once per isolate but are used by many requests.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { countRead } from './meter.js';
 
 export const CACHE_NAME = 'addressgeocoder-r2-v1';
 const ORIGIN = 'https://r2-cache.invalid';
@@ -88,7 +89,10 @@ async function r2Read(env, key, options, kind) {
     if (!obj) throw new MissingObjectError(`${key} missing from R2`);
     if (!obj.body) return null; // the precondition failed: R2 returns the object's metadata only
     return { buf: await obj.arrayBuffer(), etag: obj.etag };
-  } finally { if (s) { s.r2ms += Date.now() - t; s.r2n++; if (kind === 'block') s.blockReads++; } }
+  } finally {
+    countRead(); // for the daily budget (meter.js): every read that really went to R2
+    if (s) { s.r2ms += Date.now() - t; s.r2n++; if (kind === 'block') s.blockReads++; }
+  }
 }
 
 /** readRange for openBlob() over the R2 object `key`. One reader per opened blob; it remembers the etag its open saw. */
