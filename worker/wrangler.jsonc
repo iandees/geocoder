@@ -16,6 +16,7 @@
     "BLOB_KEY": "addresses-v1.agb",
     "RANGES_KEY": "ranges-v1.agb",
     "PLACES_KEY": "places-v2.agb",
-    "REVERSE_KEY": "reverse-v1.agb"
+    "REVERSE_KEY": "reverse-v1.agb",
+    "ADMIN_KEY": "admin-v1.agb"
   }
 }
