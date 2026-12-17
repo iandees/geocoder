@@ -43,6 +43,19 @@ def compress(item):
     return first, gzip.compress(raw, 6, mtime=0), len(raw), raw.count(b'\n')
 
 
+def write_index(out, rows, keys, offsets, extra=None):
+    """Write the gzipped index and the trailer after the last block (out is positioned at offsets[-1]). `extra` adds keys to
+    the index JSON (reverse/build_reverse_blob.py adds "spatial"); the reader ignores keys it does not know. Returns the
+    gzipped index length."""
+    doc = {'version': 1, 'rows': rows, 'keys': keys, 'offsets': offsets}
+    if extra:
+        doc.update(extra)
+    index = gzip.compress(json.dumps(doc, separators=(',', ':')).encode(), 9, mtime=0)
+    out.write(index)
+    out.write(struct.pack('<QI4s', offsets[-1], len(index), b'AGB1'))
+    return len(index)
+
+
 def write_blob(lines_path, out_path, block_bytes=262144, procs=8):
     """Write the blob. Returns a dict of stats: rows, blocks, index_bytes, max_gz, max_rows, raw_total, and per block
     block_gz / block_rows / block_keys lists (so callers can report the biggest blocks)."""
@@ -60,10 +73,7 @@ def write_blob(lines_path, out_path, block_bytes=262144, procs=8):
             raw_total += raw_len
             max_gz = max(max_gz, len(gz))
             max_rows = max(max_rows, n)
-        index = gzip.compress(json.dumps({'version': 1, 'rows': rows, 'keys': keys, 'offsets': offsets},
-                                         separators=(',', ':')).encode(), 9, mtime=0)
-        out.write(index)
-        out.write(struct.pack('<QI4s', offsets[-1], len(index), b'AGB1'))
-    return dict(rows=rows, blocks=len(keys), index_bytes=len(index), max_gz=max_gz, max_rows=max_rows,
+        index = write_index(out, rows, keys, offsets)
+    return dict(rows=rows, blocks=len(keys), index_bytes=index, max_gz=max_gz, max_rows=max_rows,
                 raw_total=raw_total, block_keys=keys, block_rows=block_rows,
                 block_gz=[offsets[i + 1] - offsets[i] for i in range(len(keys))])
