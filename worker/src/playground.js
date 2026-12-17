@@ -115,7 +115,7 @@ pre { margin: 0; max-height: 300px; overflow: auto; padding: 8px; background: va
     <fieldset class="clickmode">
       <legend>A map click:</legend>
       <label><input type="radio" name="clickmode" value="bias" checked> sets the bias point</label>
-      <label><input type="radio" name="clickmode" value="reverse"> finds the nearest addresses</label>
+      <label><input type="radio" name="clickmode" value="reverse"> reverse geocodes</label>
     </fieldset>
     <div class="examples" id="examples"><span>Try:</span></div>
     <div class="stats" id="stats" aria-live="polite"></div>
