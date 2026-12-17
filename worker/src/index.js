@@ -124,7 +124,9 @@ v1.get(
     const t1 = Date.now();
     const { features } = await geocode(q, bias);
     // init: loading the model and index in a new isolate. r2: time waiting on R2 (desc = number of reads, including init's).
-    c.header('Server-Timing', `geocode;dur=${Date.now() - t0}, init;dur=${cold ? t1 - t0 : 0}, r2;dur=${stats.r2ms};desc="${stats.r2n} reads"`);
+    // edge: time in the colo's Cache API lookups (desc = number of hits; those reads did not go to R2).
+    c.header('Server-Timing', `geocode;dur=${Date.now() - t0}, init;dur=${cold ? t1 - t0 : 0}, r2;dur=${stats.r2ms};desc="${stats.r2n} reads", `
+      + `edge;dur=${stats.edgems};desc="${stats.edgeHits} hits"`);
     c.header('X-Range-Reads', String(stats.blockReads));
     if (bias) c.header('X-Bias', `${bias.lat},${bias.lon};source=${bias.source}`);
     return geojson(c, collection(features));
