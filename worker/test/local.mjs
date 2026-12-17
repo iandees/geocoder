@@ -5,6 +5,9 @@
 //     --ranges path   TIGER ranges blob; default data/ranges.agb if that file exists. --no-ranges turns interpolation off.
 //     --places path   places blob (city / town names, for queries without a house number); default data/places.agb if that
 //                     file exists. --no-places turns place lookup off.
+//   node worker/test/local.mjs --reverse "<lat>,<lon>" [--reverse-blob path] [--radius <m>] [--limit <n>]
+//     reverse lookup against the reverse blob (default data/reverse.agb); needs no model or other blob. Prints each address and
+//     its distance in metres.
 //     --no-index      replace the address blob with an empty one, to measure the TIGER path alone on real addresses.
 //     queries.jsonl: one {"q", "lon", "lat", "bias_lat", "bias_lon"} per line; lon/lat are the expected answer, the bias
 //     fields are optional. A query is a hit when the top feature is within 0.0005 degrees of lon/lat.
@@ -15,6 +18,7 @@ import { parseRangeLine } from '../src/ranges.js';
 import { parsePlaceLine } from '../src/places.js';
 import { loadParser } from '../src/parser.js';
 import { createGeocoder } from '../src/geocoder.js';
+import { openReverseBlob, reverseLookup, DEFAULT_RADIUS_M } from '../src/reverse.js';
 
 const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(name); return i >= 0 ? args.splice(i, 2)[1] : dflt; };
@@ -28,6 +32,8 @@ const placesArg = opt('--places', null);
 const placesPath = noPlaces ? null : placesArg ?? (fs.existsSync('data/places.agb') ? 'data/places.agb' : null);
 const blobPath = opt('--blob', 'data/addresses.agb');
 const modelPath = opt('--model', 'model/model.bin');
+const reverseArg = opt('--reverse', null);
+const reverseBlobPath = opt('--reverse-blob', 'data/reverse.agb');
 const batchPath = opt('--batch', null);
 const outPath = opt('--out', null);
 const biasLat = opt('--lat', null);
@@ -49,6 +55,20 @@ async function fileReader(path) {
     return buf.buffer.slice(buf.byteOffset, buf.byteOffset + length);
   };
   return { readRange, close: () => fh.close() };
+}
+
+// Reverse geocoding needs only the reverse blob: no parser, no address index.
+if (reverseArg !== null) {
+  const m = /^\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*$/.exec(reverseArg);
+  if (!m) { console.error('--reverse takes "lat,lon"'); process.exit(2); }
+  const file = await fileReader(reverseBlobPath);
+  const rev = await openReverseBlob(file.readRange);
+  const s = performance.now();
+  const { features, reads } = await reverseLookup(rev, Number(m[1]), Number(m[2]), { radius: Number(opt('--radius', DEFAULT_RADIUS_M)), limit: Number(opt('--limit', 1)) });
+  console.log(`${features.length} features, ${reads} reads, ${(performance.now() - s).toFixed(1)} ms (${reverseBlobPath}: ${rev.rows} rows, ${rev.blocks} blocks, halo ${rev.haloM} m)`);
+  for (const f of features) console.log(' ', f.properties.label, f.geometry.coordinates.join(','), `${f.properties.source}/${f.properties.accuracy}`, `${f.properties.distance} m`);
+  await file.close();
+  process.exit(0);
 }
 
 const t0 = performance.now();
